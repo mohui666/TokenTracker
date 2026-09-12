@@ -645,6 +645,8 @@ async function handleLocalApi(req, res, url) {
       modelAgg.totals.cached_input_tokens += row.cached_input_tokens || 0;
       modelAgg.totals.cache_creation_input_tokens += row.cache_creation_input_tokens || 0;
       modelAgg.totals.reasoning_output_tokens += row.reasoning_output_tokens || 0;
+      modelAgg.totals.total_cost_usd = Number(modelAgg.totals.total_cost_usd || 0)
+        + (Number(row.total_cost_usd) || 0);
     }
 
     // 转换为最终格式
@@ -808,6 +810,10 @@ function localDataApiPlugin() {
         const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
         const isRepoPetApi = url.pathname === "/api/local-auth"
           || url.pathname === "/functions/tokentracker-pets"
+          // The subscription store schema/shape evolves with this checkout
+          // (cycle field, corrupt-store backups); a stale packaged app on
+          // :7680 would 404 the Limits-page subscription UI in dev mode.
+          || url.pathname === "/functions/tokentracker-subscription-manager"
           || url.pathname === "/api/pets/import"
           || url.pathname.startsWith("/api/pets/local/")
           || url.pathname.startsWith("/api/pets/codex/");

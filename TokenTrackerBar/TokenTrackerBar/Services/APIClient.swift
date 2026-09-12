@@ -21,10 +21,7 @@ actor APIClient {
     private(set) var latestAccountSummaryReadCompletedAt: Date?
 
     private init() {
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 10
-        config.timeoutIntervalForResource = 30
-        self.session = URLSession(configuration: config)
+        self.session = URLSession(configuration: LocalAPIConfiguration.makeSessionConfiguration())
 
         let syncConfig = URLSessionConfiguration.default
         syncConfig.timeoutIntervalForRequest = Self.localSyncResourceTimeout
@@ -43,26 +40,15 @@ actor APIClient {
 	}
 
     func fetchSummaryWithSource(from: String, to: String) async throws -> UsageSummaryFetchResult {
-        let (data, response) = try await request(
+        let (data, _) = try await request(
             "/functions/tokentracker-usage-summary",
-            queryItems: withAccountQueryItems([
+            queryItems: withTimeZoneQueryItems([
                 URLQueryItem(name: "from", value: from),
                 URLQueryItem(name: "to", value: to)
             ])
         )
-        let source: UsageSummaryViewSource
-        switch response.value(forHTTPHeaderField: "X-TokenTracker-Account-View") {
-        case "1":
-            source = .accountUpload
-        case "0":
-            source = .localQueue
-        default:
-            throw APIError.invalidResponse
-        }
+        let source: UsageSummaryViewSource = .localQueue
         let completedAt = Date()
-        if source == .accountUpload {
-            latestAccountSummaryReadCompletedAt = completedAt
-        }
         let summary = try decoder.decode(UsageSummaryResponse.self, from: data)
         return UsageSummaryFetchResult(
             summary: summary,
@@ -72,20 +58,20 @@ actor APIClient {
     }
 
 	func fetchDaily(from: String, to: String) async throws -> DailyUsageResponse {
-		try await fetch("/functions/tokentracker-usage-daily", queryItems: withAccountQueryItems([
+		try await fetch("/functions/tokentracker-usage-daily", queryItems: withTimeZoneQueryItems([
 			URLQueryItem(name: "from", value: from),
 			URLQueryItem(name: "to", value: to)
 		]))
 	}
 
 	func fetchHeatmap(weeks: Int = 52) async throws -> HeatmapResponse {
-		try await fetch("/functions/tokentracker-usage-heatmap", queryItems: withAccountQueryItems([
+		try await fetch("/functions/tokentracker-usage-heatmap", queryItems: withTimeZoneQueryItems([
 			URLQueryItem(name: "weeks", value: String(weeks))
 		]))
 	}
 
 	func fetchModelBreakdown(from: String, to: String) async throws -> ModelBreakdownResponse {
-		try await fetch("/functions/tokentracker-usage-model-breakdown", queryItems: withAccountQueryItems([
+		try await fetch("/functions/tokentracker-usage-model-breakdown", queryItems: withTimeZoneQueryItems([
 			URLQueryItem(name: "from", value: from),
 			URLQueryItem(name: "to", value: to)
 		]))
@@ -100,14 +86,14 @@ actor APIClient {
 	}
 
 	func fetchMonthly(from: String, to: String) async throws -> MonthlyUsageResponse {
-		try await fetch("/functions/tokentracker-usage-monthly", queryItems: withAccountQueryItems([
+		try await fetch("/functions/tokentracker-usage-monthly", queryItems: withTimeZoneQueryItems([
 			URLQueryItem(name: "from", value: from),
 			URLQueryItem(name: "to", value: to)
 		]))
 	}
 
 	func fetchHourly(day: String) async throws -> HourlyUsageResponse {
-		try await fetch("/functions/tokentracker-usage-hourly", queryItems: withAccountQueryItems([
+		try await fetch("/functions/tokentracker-usage-hourly", queryItems: withTimeZoneQueryItems([
 			URLQueryItem(name: "day", value: day)
 		]))
 	}
@@ -119,17 +105,25 @@ actor APIClient {
         )
     }
 
+    func fetchSubscriptions() async throws -> [SubscriptionRecord] {
+        let response: SubscriptionListResponse = try await fetch(
+            "/functions/tokentracker-subscription-manager",
+            requestTimeout: Self.usageLimitsRequestTimeout
+        )
+        return response.subscriptions ?? []
+    }
+
     func triggerSync(drain: Bool = false, auto: Bool = false) async throws -> SyncResponse {
         let body: Data
         if drain {
-            // Sync Now keeps the bounded background scan, while --drain still
-            // flushes the complete cloud backlog and gives the request lock priority.
+            // Sync Now keeps the bounded background scan and waits for the
+            // active local scan to finish before publishing fresh usage.
             body = Data(
-                #"{"auto":true,"background":true,"allLocalSources":true,"publishAccount":true,"drain":true}"#.utf8
+                #"{"auto":true,"background":true,"allLocalSources":true,"drain":true}"#.utf8
             )
         } else if auto {
             body = Data(
-                #"{"auto":true,"background":true,"allLocalSources":true,"publishAccount":true}"#.utf8
+                #"{"auto":true,"background":true,"allLocalSources":true}"#.utf8
             )
         } else {
             body = Data("{}".utf8)
@@ -204,15 +198,6 @@ actor APIClient {
 			URLQueryItem(name: "tz_offset_minutes", value: String(DateHelpers.currentUTCOffsetMinutes()))
 		]
 	}
-
-	/// Cross-device "account view": ask the local server for the same aggregate
-	/// the dashboard shows. The server returns local single-machine data instead
-	/// (X-TokenTracker-Account-View: 0) when the user isn't signed in or cloud
-	/// sync is off, so this is always safe to request.
-	private func withAccountQueryItems(_ items: [URLQueryItem]) -> [URLQueryItem] {
-		withTimeZoneQueryItems(items) + [URLQueryItem(name: "account", value: "1")]
-	}
-
     private func post<T: Decodable>(_ path: String, body: Data = Data("{}".utf8)) async throws -> T {
         guard let url = URL(string: baseURL + path) else {
             throw APIError.invalidURL

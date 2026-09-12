@@ -99,6 +99,11 @@ export function useUsageData({
     deviceId,
     timeZone,
     tzOffsetMinutes,
+    // Invalidate pending responses when the local view or mock mode changes.
+    guestAllowed,
+    mockEnabled,
+    cacheAllowed,
+    isLocalMode,
   ]);
 
   const refresh = useCallback(async () => {

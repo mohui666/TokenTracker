@@ -7,14 +7,21 @@ window, and keeps a tray icon alive.
 
 Two distribution paths are supported:
 
-- **AppImage** — the released artifact, built by CI. Self-contained (it carries
-  its own Node runtime and the built dashboard) and runs on any reasonably
-  current glibc distro without a package manager.
+- **Release packages** — an **AppImage**, a **`.deb`** and an **`.rpm`**, built
+  by CI and attached to every release.
 - **Arch package** — a `PKGBUILD` for building from a local checkout.
 
-## Install (AppImage)
+## Install
 
-Download `TokenTracker-linux-x86_64.AppImage` from the
+All three release packages carry the same embedded Node runtime and dashboard.
+
+### AppImage
+
+Self-contained — besides the Node runtime and the built dashboard it carries
+GTK3, WebKitGTK (including the `WebKitWebProcess` / `WebKitNetworkProcess`
+helpers) and appindicator, so it runs on any reasonably current glibc distro
+with no package manager and no GUI dependencies. Download
+`TokenTracker-linux-x86_64.AppImage` from the
 [latest release](https://github.com/mohui666/TokenTracker/releases/latest),
 then:
 
@@ -31,6 +38,28 @@ run without FUSE at all:
 ./TokenTracker-linux-x86_64.AppImage --appimage-extract
 ./squashfs-root/AppRun
 ```
+
+### Debian / Ubuntu (apt)
+
+```bash
+sudo apt install ./TokenTracker-linux-x86_64.deb
+```
+
+Needs `libappindicator3-1`, which lives in Ubuntu's **universe** component and
+is absent from Debian 12; use the AppImage there, which carries its own copy.
+
+### Fedora / RHEL (dnf)
+
+```bash
+sudo dnf install ./TokenTracker-linux-x86_64.rpm
+```
+
+The `.deb` and `.rpm` link against the system GTK/WebKit rather than bundling
+them — ~55MB against the AppImage's ~120MB, at the cost of a real dependency
+list. The `.deb` declares `libwebkit2gtk-4.1-0`, `libgtk-3-0`,
+`libayatana-appindicator3-1` and `libappindicator3-1`; the `.rpm` requires the
+equivalent `libwebkit2gtk-4.1.so.0`, `libgtk-3.so.0` and
+`libappindicator3.so.1`.
 
 ## Build the Arch package
 

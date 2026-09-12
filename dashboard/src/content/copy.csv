@@ -252,9 +252,15 @@ nav.group.account,shared,*,Sidebar,group_account,"Account",,active
 nav.settings,shared,*,Sidebar,nav_settings,"Settings",,active
 settings.page.title,ui,SettingsPage,SettingsPage,title,"Settings",,active
 settings.page.subtitle,ui,SettingsPage,SettingsPage,subtitle,"Manage your account, appearance, and display preferences.",,active
+settings.nav.group.personal,ui,SettingsPage,SettingsPage,nav_group_personal,"Personal",,active
+settings.nav.group.app,ui,SettingsPage,SettingsPage,nav_group_app,"App",,active
+settings.nav.group.developer,ui,SettingsPage,SettingsPage,nav_group_developer,"Developer",,active
 settings.section.appearance,ui,SettingsPage,SettingsPage,sec_appearance,"Appearance",,active
-settings.section.limits,ui,SettingsPage,SettingsPage,sec_limits,"Limits Display",,active
+settings.section.appearance.description,ui,SettingsPage,SettingsPage,sec_appearance_description,"Theme, language, currency, and number formatting.",,active
+settings.section.limits,ui,SettingsPage,SettingsPage,sec_limits,"Usage & Limits",,active
+settings.section.limits.description,ui,SettingsPage,SettingsPage,sec_limits_description,"Choose how usage is shown and configure limit providers.",,active
 settings.section.network,ui,SettingsPage,NetworkSection,sec_network,"Network",,active
+settings.section.network.description,ui,SettingsPage,NetworkSection,sec_network_description,"Control the proxy used for cloud sync and diagnostics.",,active
 settings.network.mode.label,ui,SettingsPage,NetworkSection,mode_label,"Outbound proxy",,active
 settings.network.mode.hint,ui,SettingsPage,NetworkSection,mode_hint,"Choose how Token Tracker reaches the internet for local CLI traffic such as usage limits and updates. App updates always follow the system proxy.",,active
 settings.network.mode.system,ui,SettingsPage,NetworkSection,mode_system,"System",,active
@@ -286,6 +292,8 @@ settings.network.apply_error,ui,SettingsPage,NetworkSection,apply_error,"The sav
 settings.network.save_error,ui,SettingsPage,NetworkSection,save_error,"Could not save proxy settings: {{error}}",,active
 settings.network.save_error_unprotected,ui,SettingsPage,NetworkSection,save_error_unprotected,"Could not save proxy settings: {{error}}. Outbound traffic is currently unprotected — even blocking it failed.",,active
 settings.limits.providers,ui,SettingsPage,SettingsPage,limits_providers,"Providers",,active
+settings.limits.showSubscriptions,ui,SettingsPage,SettingsPage,show_subscriptions,"Show subscriptions in limits",,active
+settings.limits.showSubscriptionsHint,ui,SettingsPage,SettingsPage,show_subscriptions_hint,"Display your manual subscription renewal bars alongside the limits.",,active
 settings.labs.island.label,ui,SettingsPage,LabsSection,island_label,"Dynamic Island",,active
 settings.labs.island.hint,ui,SettingsPage,LabsSection,island_hint,"Turn the MacBook notch into a Dynamic Island: today's tokens and spend at a glance, hover for spend and limit details.",,active
 settings.labs.island.aria,ui,SettingsPage,LabsSection,island_aria,"Toggle Dynamic Island",,active
@@ -305,6 +313,7 @@ settings.labs.sessions.label,ui,SettingsPage,LabsSection,sessions_label,"Session
 settings.labs.sessions.hint,ui,SettingsPage,LabsSection,sessions_hint,"Analyze metadata-only edit coverage, first-pass delivery, and cost per edit across Claude and Codex.",,active
 settings.labs.sessions.aria,ui,SettingsPage,LabsSection,sessions_aria,"Toggle session efficiency analysis",,active
 settings.section.labs,ui,SettingsPage,LabsSection,sec_labs,"Labs",,active
+settings.section.labs.description,ui,SettingsPage,LabsSection,sec_labs_description,"Try experimental insights before they become standard features.",,active
 qpd.card.title,ui,DashboardView,QualityPerDollarCard,title,"Quality & Avg Cost/PR",,active
 qpd.card.badge,ui,DashboardView,QualityPerDollarCard,badge,"BETA",,active
 qpd.card.subtitle,ui,DashboardView,QualityPerDollarCard,subtitle,"Avg token cost per delivery, from merged PRs and AI-attributed commits.",,active
@@ -328,9 +337,13 @@ settings.appearance.theme.system,ui,SettingsPage,SettingsPage,theme_system,"Syst
 settings.appearance.currency.label,ui,SettingsPage,SettingsPage,currency_label,"Currency",,active
 settings.appearance.currency.hint,ui,SettingsPage,SettingsPage,currency_hint,"Select the display currency for usage costs.",,active
 settings.appearance.token_format.label,ui,SettingsPage,SettingsPage,token_format_label,"Token numbers",,active
-settings.appearance.token_format.hint,ui,SettingsPage,SettingsPage,token_format_hint,"Apply K/M/B or full numbers everywhere. Hover compact values to see the exact number.",,active
+settings.appearance.token_format.hint,ui,SettingsPage,SettingsPage,token_format_hint,"Apply compact or full numbers everywhere. Hover compact values to see the exact number.",,active
 settings.appearance.token_format.compact,ui,SettingsPage,SettingsPage,token_format_compact,"Compact",,active
 settings.appearance.token_format.full,ui,SettingsPage,SettingsPage,token_format_full,"Full",,active
+settings.appearance.token_unit.label,ui,SettingsPage,SettingsPage,token_unit_label,"Number units",,active
+settings.appearance.token_unit.hint,ui,SettingsPage,SettingsPage,token_unit_hint,"Compact numbers use K/M/B or Wan/Yi units. Full numbers ignore units.",,active
+settings.appearance.token_unit.english,ui,SettingsPage,SettingsPage,token_unit_english,"K/M/B",,active
+settings.appearance.token_unit.chinese,ui,SettingsPage,SettingsPage,token_unit_chinese,"Wan/Yi",,active
 settings.appearance.currency.opt.usd,ui,SettingsPage,SettingsPage,currency_opt_usd,"USD ($)",,active
 settings.appearance.currency.opt.eur,ui,SettingsPage,SettingsPage,currency_opt_eur,"EUR (€)",,active
 settings.appearance.currency.opt.gbp,ui,SettingsPage,SettingsPage,currency_opt_gbp,"GBP (£)",,active
@@ -345,7 +358,8 @@ stats.period.last_7d,ui,DashboardPage,StatsPanel,period_last_7d,"7d",,active
 stats.period.last_30d,ui,DashboardPage,StatsPanel,period_last_30d,"30d",,active
 stats.period.avg,ui,DashboardPage,StatsPanel,period_avg,"avg",,active
 stats.period.convs,ui,DashboardPage,StatsPanel,period_convs,"convs",,active
-settings.section.menubar,ui,SettingsPage,SettingsPage,sec_menubar,"Menu Bar App",,active
+settings.section.menubar,ui,SettingsPage,SettingsPage,sec_menubar,"App & Updates",,active
+settings.section.menubar.description,ui,SettingsPage,SettingsPage,sec_menubar_description,"Manage background sync, startup behavior, and app updates.",,active
 settings.menubar.showStats,ui,SettingsPage,SettingsPage,mb_show_stats,"Show stats in menu bar",,active
 settings.menubar.showStatsHint,ui,SettingsPage,SettingsPage,mb_show_stats_hint,"Display today's token count and cost beside the menu bar icon.",,active
 pet.menubar.title,ui,PetPage,PetPage,pet_menubar_title,"Run in the menu bar",,active
@@ -477,11 +491,13 @@ usage.overview.cache_hit_rate_label,ui,DashboardPage,UsageOverview,cache_hit_rat
 usage.overview.cache_hit_rate_detail,ui,DashboardPage,UsageOverview,cache_hit_rate_detail,"{{reused}} reused / {{input}} input",,active
 usage.overview.antigravity_notice_title,ui,DashboardPage,UsageOverview,antigravity_notice_title,"Estimated tokens",,active
 usage.overview.antigravity_notice_body,ui,DashboardPage,UsageOverview,antigravity_notice_body,"Antigravity transcripts don't record real usage numbers. These counts are estimated from text length (~4 chars/token) and don't reflect Gemini's prompt-cache discount, so treat them as an upper bound, not a billing figure.",,active
+usage.overview.week_cross_month_hint,ui,DashboardPage,UsageOverview,week_cross_month_hint,"This week spans two calendar months, so its total is not directly comparable with a single month's usage",,active
 limits.panel.title,ui,LimitsPage,UsageLimitsPanel,title,"Usage Limits",,active
 limits.panel.mode_separator,ui,LimitsPage,UsageLimitsPanel,title_separator," · ",,active
 limits.label.cursor_plan,ui,LimitsPage,UsageLimitsPanel,cursor_plan,"Plan",,active
 limits.label.cursor_auto,ui,LimitsPage,UsageLimitsPanel,cursor_auto,"Auto",,active
 limits.label.cursor_api,ui,LimitsPage,UsageLimitsPanel,cursor_api,"API",,active
+limits.label.cursor_grok_bot,ui,LimitsPage,UsageLimitsPanel,cursor_grok_bot,"Grok Bot",,active
 limits.label.kiro_month,ui,LimitsPage,UsageLimitsPanel,kiro_month,"Month",,active
 limits.label.kiro_bonus,ui,LimitsPage,UsageLimitsPanel,kiro_bonus,"Bonus",,active
 limits.label.kiro_tracked_credits,ui,LimitsPage,UsageLimitsPanel,kiro_tracked_credits,"Local usage: {{credits}} credits · {{count}} turns",,active
@@ -546,8 +562,8 @@ limits.label.antigravity_gemini_weekly,ui,LimitsPage,UsageLimitsPanel,antigravit
 limits.label.antigravity_gemini_5h,ui,LimitsPage,UsageLimitsPanel,antigravity_gemini_5h,"Gm 5h",,active
 limits.label.antigravity_live,ui,LimitsPage,UsageLimitsPanel,antigravity_live,"live",,active
 limits.label.antigravity_cached,ui,LimitsPage,UsageLimitsPanel,antigravity_cached,"cached",,active
-limits.tooltip.antigravity_live,ui,LimitsPage,UsageLimitsPanel,antigravity_live_tooltip,"Real-time limits retrieved directly from the running Antigravity process.",,active
-limits.tooltip.antigravity_cached,ui,LimitsPage,UsageLimitsPanel,antigravity_cached_tooltip,"Cached limits. Run Antigravity IDE/CLI to refresh.",,active
+limits.tooltip.antigravity_live,ui,LimitsPage,UsageLimitsPanel,antigravity_live_tooltip,"Real-time limits retrieved from your Antigravity Google account.",,active
+limits.tooltip.antigravity_cached,ui,LimitsPage,UsageLimitsPanel,antigravity_cached_tooltip,"Cached limits. Refreshes from your Antigravity login; the app does not need to be open.",,active
 limits.tooltip.qoder_cached,ui,LimitsPage,UsageLimitsPanel,qoder_cached_tooltip,"Cached limits. Run Qoder to refresh.",,active
 limits.bar.sub_one_percent,ui,LimitsPage,UsageLimitsPanel,bar_sub_one_percent,"<1",,active
 limits.status.not_connected,ui,LimitsPage,UsageLimitsPanel,status_not_connected,"Not connected",,active
@@ -947,7 +963,7 @@ sessions.card.context_tooltip,dashboard,DashboardPage,SessionInsightsCard,contex
 sessions.card.privacy,dashboard,DashboardPage,SessionInsightsCard,privacy,"Local metadata only. Prompt, response, command output, and diff contents are never retained.",,active
 sessions.card.subagents,dashboard,DashboardPage,SessionInsightsCard,subagents,"Subagent dispatches",,active
 sessions.card.subagent_item,dashboard,DashboardPage,SessionInsightsCard,subagent_item,"{{name}} · {{calls}}",,active
-sessions.page.subtitle,ui,SessionsPage,SessionsPage,subtitle,"Browse your local Claude Code and Codex sessions and copy a resume command in one click.",,active
+sessions.page.subtitle,ui,SessionsPage,SessionsPage,subtitle,"Browse your local Claude Code, Codex, and Grok sessions and copy a resume command in one click.",,active
 sessions.page.refresh,ui,SessionsPage,SessionsPage,refresh,"Refresh sessions",,active
 sessions.filter.source_all,ui,SessionsPage,SessionsPage,filter_source_all,"All",,active
 sessions.filter.source_aria,ui,SessionsPage,SessionsPage,filter_source_aria,"Filter by session source",,active
@@ -969,6 +985,22 @@ sessions.col.tokens,ui,SessionsPage,SessionsPage,col_tokens,"Tokens",,active
 sessions.col.cost,ui,SessionsPage,SessionsPage,col_cost,"Cost",,active
 sessions.col.edits,ui,SessionsPage,SessionsPage,col_edits,"Edits",,active
 sessions.badge.first_pass,ui,SessionsPage,SessionsPage,badge_first_pass,"First-pass",,active
+sessions.badge.reported_cost,ui,SessionsPage,SessionsPage,badge_reported_cost,"Reported cost",,active
+sessions.badge.reported_usage,ui,SessionsPage,SessionsPage,badge_reported_usage,"Reported usage",,active
+sessions.badge.partial_usage,ui,SessionsPage,SessionsPage,badge_partial_usage,"Partial usage",,active
+sessions.badge.partial_cost,ui,SessionsPage,SessionsPage,badge_partial_cost,"Partial cost","Tokens are fully observed but at least one model in the session has no public rate.",active
+sessions.cost.partial_title,ui,SessionsPage,SessionsPage,cost_partial_title,"Lower bound - some models in this session have no public rate, so their tokens cost $0 here.","Tooltip on the greater-or-equal cost marker.",active
+sessions.grok.token_breakdown,ui,SessionsPage,SessionsPage,grok_token_breakdown,"Input {{input}} · Cache read {{cacheRead}} · Cache write {{cacheWrite}} · Output {{output}} · Reasoning {{reasoning}}",,active
+sessions.grok.runtime_breakdown,ui,SessionsPage,SessionsPage,grok_runtime_breakdown,"Model calls {{calls}} · API {{seconds}}s · Tools {{tools}} · Errors {{errors}}",,active
+sessions.grok.context_breakdown,ui,SessionsPage,SessionsPage,grok_context_breakdown,"Context {{used}} / {{window}} ({{percent}}%)",,active
+sessions.badge.subagent,ui,SessionsPage,SessionRow,badge_subagent,"Subagent",,active
+sessions.thread.expand,ui,SessionsPage,SessionRow,thread_expand,"Expand {{count}} subagents",,active
+sessions.thread.collapse,ui,SessionsPage,SessionRow,thread_collapse,"Collapse {{count}} subagents",,active
+sessions.thread.tokens_summary,ui,SessionsPage,SessionRow,tokens_summary,"Own {{own}} · Subagents {{subagents}} · Combined {{combined}}",,active
+sessions.thread.result_count,ui,SessionsPage,SessionsPage,thread_result_count,"{{roots}} root sessions · {{subagents}} subagents collapsed",,active
+sessions.thread.model_usage,ui,SessionsPage,ThreadModelUsage,model_usage,"Subagent model usage",,active
+sessions.thread.model_all,ui,SessionsPage,ThreadModelUsage,model_all,"All · {{count}} agents · {{tokens}}",,active
+sessions.thread.model_item,ui,SessionsPage,ThreadModelUsage,model_item,"{{model}} · {{count}} agents · {{tokens}}",,active
 sessions.duration.minutes,ui,SessionsPage,SessionsPage,duration_minutes,"{{minutes}}m",,active
 sessions.duration.hours,ui,SessionsPage,SessionsPage,duration_hours,"{{hours}}h {{minutes}}m",,active
 sessions.project.unknown,ui,SessionsPage,SessionsPage,project_unknown,"Untitled session",,active
@@ -979,7 +1011,7 @@ sessions.resume.copied,ui,SessionsPage,SessionsPage,resume_copied,"Resume comman
 sessions.resume.copy_failed,ui,SessionsPage,SessionsPage,resume_copy_failed,"Could not copy command",,active
 sessions.resume.unavailable,ui,SessionsPage,SessionsPage,resume_unavailable,"Resume command unavailable",,active
 sessions.empty.title,ui,SessionsPage,SessionsPage,empty_title,"No sessions yet",,active
-sessions.empty.body,ui,SessionsPage,SessionsPage,empty_body,"Run Claude Code or Codex on this machine and your sessions will show up here.",,active
+sessions.empty.body,ui,SessionsPage,SessionsPage,empty_body,"Run Claude Code, Codex, or Grok on this machine and your sessions will show up here.",,active
 sessions.empty.filtered_title,ui,SessionsPage,SessionsPage,empty_filtered_title,"No matching sessions",,active
 sessions.empty.filtered_body,ui,SessionsPage,SessionsPage,empty_filtered_body,"Try a different search, or widen the date range.",,active
 sessions.col.turns,ui,SessionsPage,SessionsPage,col_turns,"Turns",,active
@@ -1048,6 +1080,40 @@ landing.v3.how.scene.files_changed,landing,LandingPage,HowItWorksSection,scene_f
 landing.v3.how.scene.session_title,landing,LandingPage,HowItWorksSection,scene_session_title,"session log · last turn",,active
 landing.v3.how.scene.appended,landing,LandingPage,HowItWorksSection,scene_appended,"appended locally",,active
 landing.v3.how.scene.total_tokens,landing,LandingPage,HowItWorksSection,scene_total_tokens,"total tokens",,active
+subscriptions.add,ui,LimitsPage,SubscriptionSettingsCard,add,"Add subscription",,active
+subscriptions.edit,ui,LimitsPage,SubscriptionSettingsCard,edit,"Edit",,active
+subscriptions.delete,ui,LimitsPage,SubscriptionSettingsCard,delete,"Delete",,active
+subscriptions.save,ui,LimitsPage,SubscriptionSettingsCard,save,"Save",,active
+subscriptions.confirm_delete_title,ui,LimitsPage,SubscriptionSettingsCard,confirm_delete_title,"Delete this subscription?",,active
+subscriptions.delete_error,ui,LimitsPage,SubscriptionSettingsCard,delete_error,"Failed to delete. Please try again.",,active
+subscriptions.form.plan,ui,LimitsPage,SubscriptionSettingsCard,form_plan,"Plan",,active
+subscriptions.form.plan_placeholder,ui,LimitsPage,SubscriptionSettingsCard,form_plan_placeholder,"e.g. Plus, Pro",,active
+subscriptions.form.auto_renew,ui,LimitsPage,SubscriptionSettingsCard,form_auto_renew,"Auto-renew",,active
+subscriptions.form.auto_renew_on,ui,LimitsPage,SubscriptionSettingsCard,form_auto_renew_on,"On",,active
+subscriptions.form.auto_renew_off,ui,LimitsPage,SubscriptionSettingsCard,form_auto_renew_off,"Off",,active
+subscriptions.form.started_at,ui,LimitsPage,SubscriptionSettingsCard,form_started_at,"Subscription date",,active
+subscriptions.form.cycle,ui,LimitsPage,SubscriptionSettingsCard,form_cycle,"Billing cycle",,active
+subscriptions.form.cycle_weekly,ui,LimitsPage,SubscriptionSettingsCard,form_cycle_weekly,"Weekly",,active
+subscriptions.form.cycle_monthly,ui,LimitsPage,SubscriptionSettingsCard,form_cycle_monthly,"Monthly",,active
+subscriptions.form.cycle_yearly,ui,LimitsPage,SubscriptionSettingsCard,form_cycle_yearly,"Yearly",,active
+subscriptions.form.error,ui,LimitsPage,SubscriptionSettingsCard,form_error,"Something went wrong. Please try again.",,active
+subscriptions.status.auto_renew,ui,LimitsPage,SubscriptionSettingsCard,status_auto_renew,"Auto-renew on",,active
+subscriptions.status.manual,ui,LimitsPage,SubscriptionSettingsCard,status_manual,"Auto-renew off",,active
+subscriptions.label.renews_at,ui,LimitsPage,SubscriptionSettingsCard,label_renews_at,"Next renewal",,active
+subscriptions.label.expires_at,ui,LimitsPage,SubscriptionSettingsCard,label_expires_at,"Expires",,active
+subscriptions.countdown,ui,LimitsPage,SubscriptionSettingsCard,countdown,"in {{days}}d {{hours}}h {{minutes}}m",,active
+subscriptions.expired,ui,LimitsPage,SubscriptionSettingsCard,expired,"Expired",,active
+subscriptions.empty.title,ui,LimitsPage,SubscriptionSettingsCard,empty_title,"No subscriptions yet",,active
+subscriptions.empty.body,ui,LimitsPage,SubscriptionSettingsCard,empty_body,"Add a plan to keep an eye on its next renewal or expiry date.",,active
+subscriptions.load_error,ui,LimitsPage,LimitsPage,load_error,"Failed to load subscriptions.",,active
+subscriptions.inline.label,ui,LimitsPage,UsageLimitsPanel,inline_label,"Subscription",,active
+subscriptions.badge.auto_renew,ui,LimitsPage,UsageLimitsPanel,badge_auto_renew,"Auto-renew",,active
+subscriptions.badge.stops,ui,LimitsPage,UsageLimitsPanel,badge_stops,"Stops at expiry",,active
+subscriptions.form.provider,ui,LimitsPage,SubscriptionSettingsCard,form_provider,"Linked tool",,active
+subscriptions.form.provider_required,ui,LimitsPage,SubscriptionSettingsCard,form_provider_required,"Select a linked tool.",,active
+subscriptions.form.provider_taken,ui,LimitsPage,SubscriptionSettingsCard,form_provider_taken,"This tool already has a subscription. Edit the existing record instead.",,active
+subscriptions.form.provider_taken_suffix,ui,LimitsPage,SubscriptionSettingsCard,form_provider_taken_suffix,"(already subscribed)",,active
+limits.page.openSubscriptions,ui,LimitsPage,LimitsPage,open_subscriptions,"Subscriptions",,active
 limits.provider.ark_coding_plan,ui,LimitsPage,UsageLimitsPanel,provider_ark_coding_plan,"Ark Coding Plan",,active
 limits.label.ark_coding_plan_5h,ui,LimitsPage,UsageLimitsPanel,ark_coding_plan_5h,"5h",,active
 limits.label.ark_coding_plan_weekly,ui,LimitsPage,UsageLimitsPanel,ark_coding_plan_weekly,"Weekly",,active
@@ -1062,3 +1128,42 @@ limits.codingPlan.setupHint.step3,ui,LimitsPage,UsageLimitsPanel,coding_plan_hin
 limits.codingPlan.setupHint.note_app,ui,LimitsPage,UsageLimitsPanel,coding_plan_hint_note_app,"Refresh after signing in — no app restart needed.",,active
 limits.codingPlan.setupHint.copy,ui,LimitsPage,UsageLimitsPanel,coding_plan_hint_copy,"Copy",,active
 limits.codingPlan.setupHint.copied,ui,LimitsPage,UsageLimitsPanel,coding_plan_hint_copied,"Copied",,active
+limits.provider.ark_agent_plan,ui,LimitsPage,UsageLimitsPanel,provider_ark_agent_plan,"Ark Agent Plan",,active
+limits.label.ark_agent_plan_5h,ui,LimitsPage,UsageLimitsPanel,ark_agent_plan_5h,"5h",,active
+limits.label.ark_agent_plan_weekly,ui,LimitsPage,UsageLimitsPanel,ark_agent_plan_weekly,"Weekly",,active
+limits.label.ark_agent_plan_monthly,ui,LimitsPage,UsageLimitsPanel,ark_agent_plan_monthly,"Monthly",,active
+limits.agentPlan.setupHint.title,ui,LimitsPage,UsageLimitsPanel,agent_plan_hint_title,"Connect Ark Agent Plan",,active
+limits.agentPlan.setupHint.subtitle,ui,LimitsPage,UsageLimitsPanel,agent_plan_hint_subtitle,"Quota is read from the official Ark CLI (arkcli) on this machine.",,active
+limits.agentPlan.setupHint.step1,ui,LimitsPage,UsageLimitsPanel,agent_plan_hint_step1,"Install the Ark CLI from npm.",,active
+limits.agentPlan.setupHint.cta,ui,LimitsPage,UsageLimitsPanel,agent_plan_hint_cta,"View install guide",,active
+limits.agentPlan.setupHint.step2,ui,LimitsPage,UsageLimitsPanel,agent_plan_hint_step2,"Sign in with your Volcengine account (browser SSO recommended).",,active
+limits.agentPlan.setupHint.step2_remote,ui,LimitsPage,UsageLimitsPanel,agent_plan_hint_step2_remote,"Headless / remote terminals: arkcli auth login --no-browser",,active
+limits.agentPlan.setupHint.step3,ui,LimitsPage,UsageLimitsPanel,agent_plan_hint_step3,"Run these, then refresh this page:",,active
+limits.agentPlan.setupHint.note_app,ui,LimitsPage,UsageLimitsPanel,agent_plan_hint_note_app,"Refresh after signing in — no app restart needed.",,active
+limits.agentPlan.setupHint.copy,ui,LimitsPage,UsageLimitsPanel,agent_plan_hint_copy,"Copy",,active
+limits.agentPlan.setupHint.copied,ui,LimitsPage,UsageLimitsPanel,agent_plan_hint_copied,"Copied",,active
+limits.tooltip.ark_cached,ui,LimitsPage,UsageLimitsPanel,tooltip_ark_cached,"Cached limits. Run arkcli to refresh.",,active
+limits.agentPlan.setupHint.snippet_install,ui,LimitsPage,UsageLimitsPanel,agent_plan_hint_snippet_install,"npm install -g @volcengine/ark-cli",,active
+limits.agentPlan.setupHint.snippet_login,ui,LimitsPage,UsageLimitsPanel,agent_plan_hint_snippet_login,"arkcli auth login volc-sso   # browser SSO (recommended)",,active
+limits.agentPlan.setupHint.snippet_status,ui,LimitsPage,UsageLimitsPanel,agent_plan_hint_snippet_status,"arkcli auth status           # verify the session",,active
+limits.provider.command_code,ui,LimitsPage,UsageLimitsPanel,provider_command_code,"Command Code",,active
+limits.label.command_code_5h,ui,LimitsPage,UsageLimitsPanel,command_code_5h,"5h",,active
+limits.label.command_code_weekly,ui,LimitsPage,UsageLimitsPanel,command_code_weekly,"Weekly",,active
+limits.commandCode.setupHint.title,ui,LimitsPage,UsageLimitsPanel,command_code_hint_title,"Connect Command Code",,active
+limits.commandCode.setupHint.subtitle,ui,LimitsPage,UsageLimitsPanel,command_code_hint_subtitle,"Reads your subscription usage from the official Command Code API with the same login as the cmd CLI.",,active
+limits.commandCode.setupHint.step1,ui,LimitsPage,UsageLimitsPanel,command_code_hint_step1,"Option 1 — sign in with the Command Code CLI (recommended): run the login command below. TokenTracker reuses that login with no restart.",,active
+limits.commandCode.setupHint.step2,ui,LimitsPage,UsageLimitsPanel,command_code_hint_step2,"Option 2 — use an API key instead: run this command, paste your key (input stays invisible), then restart TokenTracker:",,active
+limits.commandCode.setupHint.copy,ui,LimitsPage,UsageLimitsPanel,command_code_hint_copy,"Copy",,active
+limits.commandCode.setupHint.copied,ui,LimitsPage,UsageLimitsPanel,command_code_hint_copied,"Copied",,active
+limits.commandCode.setupHint.note_app,ui,LimitsPage,UsageLimitsPanel,command_code_hint_note_app,"macOS app: use the launchctl setenv line, then reopen the app.",,active
+limits.commandCode.setupHint.snippet_login,ui,LimitsPage,UsageLimitsPanel,command_code_hint_snippet_login,"cmd login",,active
+limits.commandCode.setupHint.snippet_read,ui,LimitsPage,UsageLimitsPanel,command_code_hint_snippet_read,"read -r -s COMMAND_CODE_API_KEY",,active
+limits.commandCode.setupHint.snippet_export,ui,LimitsPage,UsageLimitsPanel,command_code_hint_snippet_export,"export COMMAND_CODE_API_KEY",,active
+limits.commandCode.setupHint.snippet_setenv,ui,LimitsPage,UsageLimitsPanel,command_code_hint_snippet_setenv,"launchctl setenv COMMAND_CODE_API_KEY ""$COMMAND_CODE_API_KEY""",,active
+limits.commandCode.setupHint.snippet_login_windows,ui,LimitsPage,UsageLimitsPanel,command_code_hint_snippet_login_windows,"cmdc auth login",,active
+limits.commandCode.setupHint.snippet_env_windows,ui,LimitsPage,UsageLimitsPanel,command_code_hint_snippet_env_windows,"$token = Read-Host -AsSecureString\n$env:COMMAND_CODE_API_KEY = [System.Net.NetworkCredential]::new('', $token).Password\n[Environment]::SetEnvironmentVariable('COMMAND_CODE_API_KEY', $env:COMMAND_CODE_API_KEY, 'User')",,active
+limits.commandCode.setupHint.note_windows,ui,LimitsPage,UsageLimitsPanel,command_code_hint_note_windows,"Windows: run in PowerShell, then restart TokenTracker.",,active
+limits.commandCode.setupHint.note_linux,ui,LimitsPage,UsageLimitsPanel,command_code_hint_note_linux,"Linux: start TokenTracker from this terminal to inherit the environment variable.",,active
+landing.discovery.tracked_usage,landing,LandingPage,index.html,tracked_usage,"Token Tracker tracks input, output, cached, and cache-creation tokens per model, project, and time window. It also detects usage limits for 14 providers, including Claude, Codex, Cursor, Gemini, Antigravity, Qoder, Qoder CN, and Command Code.",Build-time static discovery copy,active
+landing.discovery.limits_summary,landing,LandingPage,index.html,limits_summary,"live quota and subscription status for 14 providers, with last-good caching for local providers such as Antigravity and Qoder.",Build-time static discovery copy,active
+landing.discovery.faq_usage,landing,LandingPage,index.html,faq_usage,"Input, output, cached, and cache-creation tokens per model, project, and time window. It also surfaces usage limits for 14 providers, including Claude, Codex, Cursor, Gemini, Antigravity, Qoder, Qoder CN, and Command Code.",Build-time static discovery copy,active

@@ -229,12 +229,13 @@ test("local sync all-local background request forwards the source expansion flag
     assert.equal(handled, true);
     assert.equal(res.statusCode, 200);
     assert.equal(calls.length, 1);
-    assert.deepEqual(calls[0].args.slice(-5), [
+    assert.deepEqual(calls[0].args.slice(-6), [
       path.join(process.cwd(), "bin/tracker.js"),
       "sync",
       "--auto",
       "--background",
       "--all-local-sources",
+      "--wait-for-lock",
     ]);
   } finally {
     restore();
@@ -354,7 +355,7 @@ test("local sync only treats boolean true as background or lightweight", async (
       assert.equal(handled, true);
       assert.equal(res.statusCode, 200);
       assert.equal(calls.length, 1);
-      assert.deepEqual(calls[0].args.slice(-3), [path.join(process.cwd(), "bin/tracker.js"), "sync", "--auto"]);
+      assert.deepEqual(calls[0].args.slice(-4), [path.join(process.cwd(), "bin/tracker.js"), "sync", "--auto", "--wait-for-lock"]);
     } finally {
       restore();
     }
@@ -394,7 +395,7 @@ test("local sync only treats boolean true as drain", async () => {
       assert.equal(handled, true);
       assert.equal(res.statusCode, 200);
       assert.equal(calls.length, 1);
-      assert.deepEqual(calls[0].args.slice(-2), [path.join(process.cwd(), "bin/tracker.js"), "sync"]);
+      assert.deepEqual(calls[0].args.slice(-3), [path.join(process.cwd(), "bin/tracker.js"), "sync", "--wait-for-lock"]);
     } finally {
       restore();
     }

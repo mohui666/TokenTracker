@@ -21,12 +21,20 @@ const PI_SUBSCRIPTION_SOURCES = new Set([
   "prime-agent-github-copilot",
   "prime-agent-copilot",
 ]);
+// LM Studio's server logs describe inference served by the local developer
+// server (including LM Link). Secure Cloud usage has a separate billing path
+// and is not present in these logs.
+const LOCAL_INFERENCE_SOURCES = new Set(["lmstudio"]);
+// OpenAI long-context pricing depends on a single request's raw input,
+// including cached tokens, never a session/day aggregate. Astra supports
+// a larger context window; only observed request subsets receive the premium.
+const OPENAI_LONG_CONTEXT_INPUT_THRESHOLD = 272_000;
+const SOURCES_WITH_AUTHORITATIVE_COST = new Set(["grok"]);
 const SEED_SNAPSHOT_PATH = path.resolve(__dirname, "seed-snapshot.json");
 const DEEPSEEK_TIME_PRICED_MODELS = [
   "deepseek-v4-flash",
   "deepseek-v4-pro",
 ];
-
 // Sync seed load. Done at require-time so callers that haven't awaited
 // ensurePricingLoaded() (e.g. tests, vite mock startup, edge functions) still
 // get LiteLLM-backed pricing instead of all-zero. ensurePricingLoaded() will
@@ -154,6 +162,9 @@ function isDeepSeekOffPeak(row) {
 
 function getRowPricing(row) {
   const pricing = getModelPricing(row?.model, { source: row?.source });
+  // AStudio uses iFlytek MaaS fixed prices and does not inherit DeepSeek public API
+  // time-based discounts.
+  if (String(row?.source || "").toLowerCase() === "acode") return pricing;
   if (!isDeepSeekTimePricedModel(row?.model) || !isDeepSeekOffPeak(row)) return pricing;
   return {
     ...pricing,
@@ -168,16 +179,27 @@ function getRowPricing(row) {
 // computeRowCost in src/lib/local-api.js. Moved here so vite mock + local
 // server share one source of truth.
 function computeRowCost(row) {
+  if (LOCAL_INFERENCE_SOURCES.has(String(row?.source || "").toLowerCase())) return 0;
   // Pi can route a turn through a subscription-backed Copilot provider. Pi's
   // usage record reports a zero marginal cost for those turns; do not
   // reinterpret the Claude model name as an Anthropic API bill.
   if (PI_SUBSCRIPTION_SOURCES.has(String(row?.source || "").toLowerCase())) return 0;
+  // Some providers (currently Grok) persist an exact server-reported cost on
+  // the usage bucket. Prefer it when positive; zero remains the legacy
+  // "unreported" sentinel and falls through to model pricing.
+  const reportedCost = Number(row?.total_cost_usd);
+  if (
+    SOURCES_WITH_AUTHORITATIVE_COST.has(row?.source) &&
+    Number.isFinite(reportedCost) &&
+    reportedCost > 0
+  ) return reportedCost;
   const pricing = getRowPricing(row);
-  const reasoningIncludedInOutput = row.source === "codex" || row.source === "every-code";
+  const reasoningIncludedInOutput =
+    row.source === "codex" || row.source === "acode" || row.source === "every-code";
   const reasoningCost = reasoningIncludedInOutput
     ? 0
     : (row.reasoning_output_tokens || 0) * (pricing.output || 0);
-  return (
+  const baseCost = (
     ((row.input_tokens || 0) * (pricing.input || 0) +
       (row.output_tokens || 0) * (pricing.output || 0) +
       (row.cached_input_tokens || 0) * (pricing.cache_read || 0) +
@@ -185,6 +207,37 @@ function computeRowCost(row) {
       reasoningCost) /
     1_000_000
   );
+
+  const model = String(row?.model || "").toLowerCase();
+  const usesOpenAILongContextTier =
+    model === "gpt-5.6" || model.includes("gpt-5.6-sol") || model.includes("gpt-6-astra");
+  if (!usesOpenAILongContextTier) return baseCost;
+
+  const bounded = (value, total) => Math.min(
+    Math.max(0, Number(value) || 0),
+    Math.max(0, Number(total) || 0),
+  );
+  // The parser records only usage from requests whose cache-inclusive input
+  // exceeded 272K. OpenAI prices the whole such request at 2x input and 1.5x
+  // output, so add the premium over the standard-rate base exactly once.
+  const longInput = bounded(row.long_context_input_tokens, row.input_tokens);
+  const longCached = bounded(row.long_context_cached_input_tokens, row.cached_input_tokens);
+  const longCacheWrite = bounded(
+    row.long_context_cache_creation_input_tokens,
+    row.cache_creation_input_tokens,
+  );
+  const longOutput = bounded(row.long_context_output_tokens, row.output_tokens);
+  const longReasoning = reasoningIncludedInOutput
+    ? 0
+    : bounded(row.long_context_reasoning_output_tokens, row.reasoning_output_tokens);
+  const longContextPremium = (
+    longInput * (pricing.input || 0) +
+    longCached * (pricing.cache_read || 0) +
+    longCacheWrite * (pricing.cache_write || 0) +
+    0.5 * longOutput * (pricing.output || 0) +
+    0.5 * longReasoning * (pricing.output || 0)
+  ) / 1_000_000;
+  return baseCost + longContextPremium;
 }
 
 // Backwards-compatible MODEL_PRICING export. Test at
@@ -204,6 +257,7 @@ module.exports = {
   resetPricingForTests,
   MODEL_PRICING,
   ZERO_PRICING,
+  OPENAI_LONG_CONTEXT_INPUT_THRESHOLD,
   // Internal hooks for tests.
   __getStateForTests: () => state,
 };

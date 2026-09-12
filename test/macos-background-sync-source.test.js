@@ -22,7 +22,7 @@ test("macOS background sync sends auto background while Sync Now drains", () => 
   );
   assert.match(
     apiClient,
-    /if drain \{[\s\S]*"auto":true,"background":true,"allLocalSources":true,"publishAccount":true,"drain":true[\s\S]*\} else if auto \{[\s\S]*"auto":true,"background":true,"allLocalSources":true,"publishAccount":true/,
+    /if drain \{[\s\S]*"auto":true,"background":true,"allLocalSources":true,"drain":true[\s\S]*\} else if auto \{[\s\S]*"auto":true,"background":true,"allLocalSources":true/,
   );
   assert.match(
     viewModel,
@@ -43,11 +43,8 @@ test("macOS background sync sends auto background while Sync Now drains", () => 
     /localSyncResourceTimeout: TimeInterval = 130[\s\S]*syncConfig\.timeoutIntervalForResource = Self\.localSyncResourceTimeout[\s\S]*requestSession = path == "\/functions\/tokentracker-local-sync"/,
     "Local sync requests need a resource timeout longer than the server's 120-second child timeout.",
   );
-  assert.match(
-    apiClient,
-    /func fetchSummaryWithSource\([\s\S]*X-TokenTracker-Account-View[\s\S]*latestAccountSummaryReadCompletedAt = completedAt/,
-    "Every summary response should return its own authority and track account-cache completion.",
-  );
+  assert.match(apiClient, /let source: UsageSummaryViewSource = \.localQueue/);
+  assert.doesNotMatch(apiClient, /fetchWithSource|X-TokenTracker-Account|"publishAccount"/);
   assert.match(
     viewModel,
     /summaryPublicationState\.record\([\s\S]*for: \.today[\s\S]*for: \.rolling[\s\S]*for: \.total/,

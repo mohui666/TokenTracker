@@ -127,6 +127,11 @@ export function useTrendData({
     sharedRows,
     sharedFrom,
     sharedTo,
+    // Invalidate pending responses when the local view or mock mode changes.
+    guestAllowed,
+    mockEnabled,
+    cacheAllowed,
+    isLocalMode,
   ]);
 
   const refresh = useCallback(async () => {

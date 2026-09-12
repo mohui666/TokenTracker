@@ -11,7 +11,7 @@ const { promisify } = require("node:util");
 const {
   detectClaudeCodeCredentialsPresence,
   detectClaudeCodeSubscriptionDetails,
-  readClaudeCodeAccessToken,
+  readClaudeCodeOauthToken,
   readCodexAccessToken,
   readCodexAuthBundle,
 } = require("./subscriptions");
@@ -22,14 +22,18 @@ const {
 } = require("./codex-token-refresh");
 const {
   isCursorInstalled,
-  extractCursorSessionToken,
+  extractCursorAuth,
   fetchCursorUsageSummary,
+  fetchCursorSandAccessStatus,
+  fetchCursorSandUsageStatus,
 } = require("./cursor-config");
 const { fetchGrokLimits } = require("./grok-limits");
 const { fetchZcodeLimits } = require("./zcode-limits");
 const { fetchOpencodeGoLimits } = require("./opencode-go-limits");
+const { fetchCommandcodeLimits } = require("./commandcode-limits");
 const { fetchQoderLimits, fetchQoderCnLimits } = require("./qoder-limits");
 const { fetchArkCodingPlanLimits } = require("./ark-coding-plan-limits");
+const { fetchArkAgentPlanLimits } = require("./ark-agent-plan-limits");
 const { fetchProviderServiceStatus } = require("./provider-status");
 const { readSqliteJsonRows, readSqliteJsonRowsAsync } = require("./sqlite-reader");
 const {
@@ -53,6 +57,38 @@ const DEFAULT_PROVIDER_TIMEOUT_MS = 15_000;
 const ANTIGRAVITY_LIMITS_CACHE_FILE = "usage-limits-cache.json";
 const ANTIGRAVITY_LIMITS_CACHE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const ANTIGRAVITY_LIMITS_CACHE_UNKNOWN_RESET_TTL_MS = 12 * 60 * 60 * 1000;
+// Same client id PokeTokenBar and the agy binary embed. This client requires a
+// client_secret; without it a refresh is rejected as 400 invalid_request, so
+// remote renewal is unavailable. After expiry, quota depends on a local
+// Antigravity/agy process or the user signing in again.
+const ANTIGRAVITY_OAUTH_CLIENT_ID = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
+const ANTIGRAVITY_OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token";
+const ANTIGRAVITY_LOAD_CODE_ASSIST_URL = "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist";
+// The daily- host is what the Antigravity app uses. The unprefixed host often
+// returns remainingFraction=1 for Gemini buckets (looks like 100% free).
+const ANTIGRAVITY_QUOTA_SUMMARY_URLS = Object.freeze([
+  "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
+  "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
+]);
+const ANTIGRAVITY_USER_AGENT = "antigravity/2.9.1";
+const ANTIGRAVITY_TOKEN_REFRESH_SKEW_MS = 60 * 1000;
+// Per-step ceilings for the Antigravity serial chain. `providerTimeoutMs` bounds the
+// whole chain (see fetchAntigravityLimits); these only cap a single step, so one slow
+// call cannot spend a budget that later steps — and the cache fallback — still need.
+// Every step's effective timeout is min(ceiling, remaining budget − guard).
+const ANTIGRAVITY_REMOTE_TIMEOUT_MS = 8000;
+const ANTIGRAVITY_PROCESS_SCAN_TIMEOUT_MS = 4000;
+const ANTIGRAVITY_LOCAL_REQUEST_TIMEOUT_MS = 8000;
+// Reserved tail of the provider budget. Without it the chain can consume the budget
+// right up to the outer race, leaving no time for readAntigravityLimitsCache — the
+// user would get a red error instead of the stale-but-usable bars the cache exists for.
+// Proportional with an absolute cap: a flat reserve larger than the whole budget would
+// skip every step and guarantee the error it exists to prevent.
+const ANTIGRAVITY_BUDGET_GUARD_MS = 1500;
+const ANTIGRAVITY_BUDGET_GUARD_FRACTION = 0.15;
+const ANTIGRAVITY_BUDGET_EXHAUSTED_MESSAGE = "Antigravity quota lookup timed out.";
+const ANTIGRAVITY_AUTH_EXPIRED_MESSAGE = "Not logged in to Antigravity. Launch Antigravity once to authenticate.";
+const ANTIGRAVITY_NOT_RUNNING_MESSAGE = "Antigravity IDE is not running. Launch Antigravity to see usage limits.";
 // Claude shares its OAuth usage endpoint budget with Claude Code itself, so a transient
 // 429 is common. Persist the last successful read so the panel can keep showing it instead
 // of flashing a red error. Separate file from Antigravity's (whose writer rewrites the whole
@@ -66,6 +102,13 @@ const CLAUDE_LIMITS_CACHE_FRESH_TTL_MS = 10 * 60 * 1000;
 // error, mirroring the Claude stale-fallback path.
 const CODEX_LIMITS_CACHE_FILE = "codex-usage-limits-cache.json";
 const CODEX_LIMITS_CACHE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+// OpenCode Go hits opencode.ai over the public internet (15s timeout) with no local CLI to
+// fall back on. A transient 5xx / timeout previously left the panel blank until the next
+// 2-minute poll — persist the last successful windows so a blip serves stale bars instead
+// of a flash of "fetch failed" (mirrors Claude / Codex / Antigravity).
+const OPENCODE_GO_LIMITS_CACHE_FILE = "opencode-go-usage-limits-cache.json";
+const OPENCODE_GO_LIMITS_CACHE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const OPENCODE_GO_LOCAL_ESTIMATE_CACHE_MAX_AGE_MS = 60 * 60 * 1000;
 // A 429 from the usage endpoint carries a long `retry-after` (often 20+ minutes). Persist
 // the cooldown so every surface — this process, the menu bar app's embedded server, a later
 // restart — stops calling until it expires. Hammering during the cooldown just renews the
@@ -671,20 +714,48 @@ function normalizeCursorUsageSummary(body) {
   };
 }
 
+function normalizeCursorSandUsageStatus(body, { eligible = true } = {}) {
+  if (!eligible || !body || body.includedLimitZero === true) return null;
+  const usedPercent = clampPercent(body.usagePercent);
+  const resetAt = typeof body.nextResetAt === "string" ? body.nextResetAt : null;
+  if (usedPercent === null || !resetAt || !Number.isFinite(Date.parse(resetAt))) return null;
+
+  const periodStart = typeof body.currentPeriodStart === "string" ? body.currentPeriodStart : null;
+  const periodStartMs = Date.parse(periodStart || "");
+  const resetAtMs = Date.parse(resetAt);
+  const windowSeconds = Number.isFinite(periodStartMs) && resetAtMs > periodStartMs
+    ? Math.round((resetAtMs - periodStartMs) / 1000)
+    : null;
+  return buildWindow({ usedPercent, resetAt, windowSeconds });
+}
+
 async function fetchCursorLimits({ home, fetchImpl = fetch } = {}) {
   if (!isCursorInstalled({ home })) {
     return { configured: false };
   }
-  const auth = extractCursorSessionToken({ home });
-  if (!auth?.cookie) {
+  const auth = extractCursorAuth({ home });
+  if (!auth?.cookie || !auth?.accessToken) {
     return { configured: false };
   }
   try {
-    const body = await fetchCursorUsageSummary({ cookie: auth.cookie, fetchImpl });
+    // The web summary and Grok Bot (internally "Sand") RPCs are independent.
+    // Fetch them concurrently so the fourth window does not add two network
+    // round-trips to every LIMITS refresh. Sand failures are intentionally
+    // isolated: older Cursor accounts/servers must keep their existing three
+    // monthly windows instead of turning the whole provider red.
+    const [body, sandAccessResult, sandUsageResult] = await Promise.all([
+      fetchCursorUsageSummary({ cookie: auth.cookie, fetchImpl }),
+      fetchCursorSandAccessStatus({ accessToken: auth.accessToken, fetchImpl }).catch(() => null),
+      fetchCursorSandUsageStatus({ accessToken: auth.accessToken, fetchImpl }).catch(() => null),
+    ]);
+    const grokBotWindow = normalizeCursorSandUsageStatus(sandUsageResult, {
+      eligible: sandAccessResult?.granted === true,
+    });
     return {
       configured: true,
       error: null,
       ...normalizeCursorUsageSummary(body),
+      quaternary_window: grokBotWindow,
     };
   } catch (error) {
     return {
@@ -1845,20 +1916,30 @@ function describeCopilotOtelStatus({ home, env = process.env } = {}) {
   const explicitPath = typeof env.COPILOT_OTEL_FILE_EXPORTER_PATH === "string"
     ? env.COPILOT_OTEL_FILE_EXPORTER_PATH
     : "";
-  const defaultDir = path.join(resolvedHome, ".copilot", "otel");
-  let hasFiles = false;
-  try {
-    if (fs.existsSync(defaultDir)) {
-      hasFiles = fs.readdirSync(defaultDir).some((entry) => entry.endsWith(".jsonl"));
-    }
-  } catch (_e) {}
-  if (!hasFiles && explicitPath && fs.existsSync(explicitPath)) hasFiles = true;
+  const defaultDirs = [
+    path.join(resolvedHome, ".copilot", "otel"),
+    path.join(resolvedHome, ".copilot-otel"),
+  ];
+  const detectedPaths = [];
+  for (const defaultDir of defaultDirs) {
+    try {
+      if (!fs.existsSync(defaultDir)) continue;
+      for (const entry of fs.readdirSync(defaultDir)) {
+        if (entry.endsWith(".jsonl")) {
+          detectedPaths.push(path.join(defaultDir, entry));
+        }
+      }
+    } catch (_e) {}
+  }
+  if (explicitPath && fs.existsSync(explicitPath)) detectedPaths.push(explicitPath);
   return {
     otel_enabled: enabled && (exporterType === "" || exporterType === "file"),
     otel_exporter_type: exporterType || null,
     otel_path: explicitPath || null,
-    otel_default_dir: defaultDir,
-    otel_has_files: hasFiles,
+    otel_default_dir: defaultDirs[0],
+    otel_default_dirs: defaultDirs,
+    otel_detected_paths: detectedPaths,
+    otel_has_files: detectedPaths.length > 0,
   };
 }
 
@@ -2066,7 +2147,12 @@ function parseWindowsProcesses(output) {
     .filter((entry) => Number.isFinite(entry.pid) && entry.command);
 }
 
-async function detectAntigravityProcess({ commandRunner, platform = process.platform } = {}) {
+async function detectAntigravityProcess({
+  commandRunner,
+  platform = process.platform,
+  timeoutMs = ANTIGRAVITY_PROCESS_SCAN_TIMEOUT_MS,
+  signal,
+} = {}) {
   let processes;
   if (platform === "win32") {
     const script = [
@@ -2078,13 +2164,23 @@ async function detectAntigravityProcess({ commandRunner, platform = process.plat
       commandRunner,
       "powershell.exe",
       ["-NoProfile", "-NonInteractive", "-Command", script],
-      { timeout: 4000 },
+      { timeout: timeoutMs, signal },
     );
     processes = parseWindowsProcesses(result?.stdout);
   } else {
-    const result = await runCommand(commandRunner, "/bin/ps", ["-ax", "-o", "pid=,command="], {
-      timeout: 4000,
+    let result = await runCommand(commandRunner, "/bin/ps", ["-ax", "-o", "pid=,command="], {
+      timeout: timeoutMs,
+      signal,
     });
+    const isSpawnFailure = result?.error
+      && result.error.code !== "ETIMEDOUT"
+      && result.error.name !== "AbortError";
+    if (isSpawnFailure && !result?.stdout) {
+      result = await runCommand(commandRunner, "ps", ["-ax", "-o", "pid=,command="], {
+        timeout: timeoutMs,
+        signal,
+      });
+    }
     processes = String(result?.stdout || "")
       .split("\n")
       .map(parseProcessLine)
@@ -2398,26 +2494,124 @@ function writeCodexLimitsCache(limits, { home, nowMs = Date.now() } = {}) {
   } catch (_error) {}
 }
 
+function resolveOpencodeGoLimitsCachePath({ home } = {}) {
+  return path.join(home || os.homedir(), ".tokentracker", "tracker", OPENCODE_GO_LIMITS_CACHE_FILE);
+}
+
+function hasOpencodeGoWindow(limits) {
+  return Boolean(limits?.primary_window || limits?.secondary_window || limits?.tertiary_window);
+}
+
+function isOpencodeGoCacheWindowUsable(window, { nowMs } = {}) {
+  if (!window || typeof window !== "object") return false;
+  const resetAtMs = parseTimeMs(window.reset_at);
+  if (resetAtMs === null) return true;
+  return resetAtMs > nowMs;
+}
+
+function normalizeOpencodeGoCachedLimits(
+  raw,
+  { nowMs = Date.now(), maxAgeMs } = {},
+) {
+  const effectiveMaxAge = Number.isFinite(maxAgeMs)
+    ? maxAgeMs
+    : raw?.source === "local-estimate"
+      ? OPENCODE_GO_LOCAL_ESTIMATE_CACHE_MAX_AGE_MS
+      : OPENCODE_GO_LIMITS_CACHE_MAX_AGE_MS;
+  const cachedAtMs = parseTimeMs(raw?.cached_at);
+  if (!Number.isFinite(cachedAtMs)) return null;
+  if (cachedAtMs > nowMs + 60_000) return null;
+  if (nowMs - cachedAtMs > effectiveMaxAge) return null;
+
+  const cached = {
+    configured: true,
+    error: null,
+    source: typeof raw?.source === "string" ? raw.source : "api",
+    subscription_status: typeof raw?.subscription_status === "string" ? raw.subscription_status : null,
+    plan_label: typeof raw?.plan_label === "string" ? raw.plan_label : null,
+    primary_window: isOpencodeGoCacheWindowUsable(raw?.primary_window, { nowMs }) ? raw.primary_window : null,
+    secondary_window: isOpencodeGoCacheWindowUsable(raw?.secondary_window, { nowMs }) ? raw.secondary_window : null,
+    tertiary_window: isOpencodeGoCacheWindowUsable(raw?.tertiary_window, { nowMs }) ? raw.tertiary_window : null,
+    stale: true,
+    cached_at: raw.cached_at,
+  };
+  return hasOpencodeGoWindow(cached) ? cached : null;
+}
+
+function readOpencodeGoLimitsCache({ home, nowMs = Date.now() } = {}) {
+  const cachePath = resolveOpencodeGoLimitsCachePath({ home });
+  try {
+    const parsed = JSON.parse(fs.readFileSync(cachePath, "utf8"));
+    return normalizeOpencodeGoCachedLimits(parsed?.opencodeGo, { nowMs });
+  } catch (_error) {
+    return null;
+  }
+}
+
+function writeOpencodeGoLimitsCache(limits, { home, nowMs = Date.now() } = {}) {
+  if (!limits?.configured || limits.error || !hasOpencodeGoWindow(limits)) return;
+  const cachePath = resolveOpencodeGoLimitsCachePath({ home });
+  const payload = {
+    opencodeGo: {
+      source: limits.source || "api",
+      subscription_status: limits.subscription_status || null,
+      plan_label: limits.plan_label || null,
+      primary_window: limits.primary_window || null,
+      secondary_window: limits.secondary_window || null,
+      tertiary_window: limits.tertiary_window || null,
+      cached_at: new Date(nowMs).toISOString(),
+    },
+  };
+  try {
+    fs.mkdirSync(path.dirname(cachePath), { recursive: true });
+    const tmpPath = `${cachePath}.${process.pid}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), { encoding: "utf8", mode: 0o600 });
+    fs.renameSync(tmpPath, cachePath);
+  } catch (_error) {}
+}
+
 function resolveClaudeRateLimitPath({ home } = {}) {
   return path.join(home || os.homedir(), ".tokentracker", "tracker", CLAUDE_RATE_LIMIT_FILE);
 }
 
+function claudeTokenExpiryStamp(tokenExpiresAtMs) {
+  return Number.isFinite(tokenExpiresAtMs)
+    ? new Date(tokenExpiresAtMs).toISOString()
+    : null;
+}
+
 // Returns the cooldown expiry in ms if a 429 cooldown is still active, else null.
-function readClaudeRateLimitRetryAtMs({ home, nowMs = Date.now() } = {}) {
+// A cooldown armed for a previous access token must not outlive that token: after
+// the user refreshes the Claude Code login, forceRefresh still cannot punch through
+// this file, so a cooldown stamped with a different token expiry is discarded.
+// The token's own expiry identifies the credential without persisting anything
+// derived from the secret.
+function readClaudeRateLimitRetryAtMs({ home, nowMs = Date.now(), tokenExpiresAtMs } = {}) {
+  const cachePath = resolveClaudeRateLimitPath({ home });
   try {
-    const parsed = JSON.parse(fs.readFileSync(resolveClaudeRateLimitPath({ home }), "utf8"));
+    const parsed = JSON.parse(fs.readFileSync(cachePath, "utf8"));
     const retryAtMs = parseTimeMs(parsed?.retry_at);
-    if (retryAtMs !== null && retryAtMs > nowMs) return retryAtMs;
+    if (retryAtMs === null || retryAtMs <= nowMs) return null;
+    const stampedExpiry = typeof parsed.token_expires_at === "string"
+      ? parsed.token_expires_at
+      : null;
+    if (stampedExpiry && stampedExpiry !== claudeTokenExpiryStamp(tokenExpiresAtMs)) {
+      clearClaudeRateLimitCooldown({ home });
+      return null;
+    }
+    return retryAtMs;
   } catch (_error) {}
   return null;
 }
 
-function writeClaudeRateLimitCooldown(retryAfterSec, { home, nowMs = Date.now() } = {}) {
+function writeClaudeRateLimitCooldown(retryAfterSec, { home, nowMs = Date.now(), tokenExpiresAtMs } = {}) {
   const sec = Number.isFinite(retryAfterSec) && retryAfterSec > 0
     ? Math.min(retryAfterSec, CLAUDE_RATE_LIMIT_MAX_COOLDOWN_SEC)
     : CLAUDE_RATE_LIMIT_DEFAULT_COOLDOWN_SEC;
   const cachePath = resolveClaudeRateLimitPath({ home });
   const payload = { retry_at: new Date(nowMs + sec * 1000).toISOString() };
+  const expiryStamp = claudeTokenExpiryStamp(tokenExpiresAtMs);
+  if (expiryStamp) payload.token_expires_at = expiryStamp;
   try {
     fs.mkdirSync(path.dirname(cachePath), { recursive: true });
     const tmpPath = `${cachePath}.${process.pid}.tmp`;
@@ -2471,13 +2665,78 @@ function parseWindowsListeningPorts(output, pid) {
   return Array.from(ports).sort((a, b) => a - b);
 }
 
-async function listAntigravityPorts(pid, { commandRunner, platform = process.platform } = {}) {
+function parseLinuxProcListeningPorts(pid, { procRoot = "/proc" } = {}) {
+  const numPid = Number(pid);
+  if (!Number.isFinite(numPid) || numPid <= 0) return [];
+  const inodes = new Set();
+  try {
+    const fds = fs.readdirSync(path.join(procRoot, String(numPid), "fd"));
+    for (const fd of fds) {
+      try {
+        const link = fs.readlinkSync(path.join(procRoot, String(numPid), "fd", fd));
+        const m = link.match(/^socket:\[(\d+)\]$/);
+        if (m) inodes.add(m[1]);
+      } catch {}
+    }
+  } catch {
+    return [];
+  }
+  if (inodes.size === 0) return [];
+
+  const ports = new Set();
+  for (const table of [path.join(procRoot, "net", "tcp"), path.join(procRoot, "net", "tcp6")]) {
+    try {
+      const content = fs.readFileSync(table, "utf8");
+      for (const line of content.split("\n")) {
+        const parts = line.trim().split(/\s+/);
+        if (parts.length > 9 && parts[3] === "0A") {
+          const inode = parts[9];
+          if (inodes.has(inode)) {
+            const portHex = parts[1]?.split(":")[1];
+            if (portHex) {
+              const port = parseInt(portHex, 16);
+              if (Number.isInteger(port) && port > 0 && port <= 65535) {
+                ports.add(port);
+              }
+            }
+          }
+        }
+      }
+    } catch {}
+  }
+  return Array.from(ports).sort((a, b) => a - b);
+}
+
+function parseSsListeningPorts(output, pid) {
+  const ports = new Set();
+  const pidPattern = pid ? new RegExp(`\\bpid=${pid}\\b`) : null;
+  for (const line of String(output || "").split("\n")) {
+    if (!line.includes("LISTEN")) continue;
+    if (pidPattern && !pidPattern.test(line)) continue;
+    const match = line.match(/:(\d+)\s+/);
+    if (match) {
+      const port = Number(match[1]);
+      if (Number.isInteger(port) && port > 0 && port <= 65535) {
+        ports.add(port);
+      }
+    }
+  }
+  return Array.from(ports).sort((a, b) => a - b);
+}
+
+async function listAntigravityPorts(pid, {
+  commandRunner,
+  platform = process.platform,
+  timeoutMs = ANTIGRAVITY_PROCESS_SCAN_TIMEOUT_MS,
+  procRoot = "/proc",
+  signal,
+} = {}) {
   if (platform === "win32") {
     const result = await runCommand(
       commandRunner,
       "netstat.exe",
       ["-ano", "-p", "tcp"],
-      { timeout: 4000 },
+      { timeout: timeoutMs, signal },
     );
     const ports = parseWindowsListeningPorts(result?.stdout, pid);
     if (!ports.length) {
@@ -2485,21 +2744,48 @@ async function listAntigravityPorts(pid, { commandRunner, platform = process.pla
     }
     return ports;
   }
+
+  // On Linux, try procfs first when no mock command runner is provided (zero-spawn, no dependencies).
+  if (platform === "linux" && !commandRunner) {
+    const procPorts = parseLinuxProcListeningPorts(pid, { procRoot });
+    if (procPorts.length > 0) return procPorts;
+  }
+
   const lsof = await resolveLsofBinary({ commandRunner });
-  if (!lsof) {
+  if (lsof) {
+    const result = await runCommand(
+      commandRunner,
+      lsof,
+      ["-nP", "-iTCP", "-sTCP:LISTEN", "-a", "-p", String(pid)],
+      { timeout: timeoutMs, signal },
+    );
+    const ports = parseListeningPorts(result?.stdout);
+    if (ports.length > 0) return ports;
+  }
+
+  // On Linux, fall back to procfs (honoring procRoot) or ss if lsof is absent or yielded no ports.
+  if (platform === "linux") {
+    const procPorts = parseLinuxProcListeningPorts(pid, { procRoot });
+    if (procPorts.length > 0) return procPorts;
+
+    const ss = await whichBinary("ss", { commandRunner });
+    if (ss) {
+      const result = await runCommand(
+        commandRunner,
+        ss,
+        ["-H", "-tlpn"],
+        { timeout: timeoutMs, signal },
+      );
+      const ssPorts = parseSsListeningPorts(result?.stdout, pid);
+      if (ssPorts.length > 0) return ssPorts;
+    }
+  }
+
+  if (!lsof && platform !== "linux") {
     throw new Error("Antigravity port detection needs lsof. Install it, then retry.");
   }
-  const result = await runCommand(
-    commandRunner,
-    lsof,
-    ["-nP", "-iTCP", "-sTCP:LISTEN", "-a", "-p", String(pid)],
-    { timeout: 4000 },
-  );
-  const ports = parseListeningPorts(result?.stdout);
-  if (!ports.length) {
-    throw new Error("Antigravity is running but not exposing ports yet. Try again in a few seconds.");
-  }
-  return ports;
+
+  throw new Error("Antigravity is running but not exposing ports yet. Try again in a few seconds.");
 }
 
 function antigravityDefaultBody() {
@@ -2537,11 +2823,12 @@ function requestLocalJson({
   path,
   body,
   csrfToken,
-  timeoutMs = 8000,
+  timeoutMs = ANTIGRAVITY_LOCAL_REQUEST_TIMEOUT_MS,
   requestFn,
+  signal,
 }) {
   if (typeof requestFn === "function") {
-    return requestFn({ scheme, port, path, body, csrfToken, timeoutMs });
+    return requestFn({ scheme, port, path, body, csrfToken, timeoutMs, signal });
   }
 
   const client = scheme === "https" ? https : http;
@@ -2564,6 +2851,9 @@ function requestLocalJson({
         rejectUnauthorized: false,
         timeout: timeoutMs,
         headers,
+        // Without this the provider race only stops *waiting* — the socket stays
+        // open past the deadline. http.request aborts and emits 'error' instead.
+        signal,
       },
       (res) => {
         let data = "";
@@ -2715,11 +3005,17 @@ function normalizeAntigravityResponse(body, { fallbackToConfigs = false } = {}) 
 }
 
 function normalizeAntigravityQuotaSummary(body) {
-  if (!antigravityCodeIsOk(body?.code)) {
+  if (body?.code !== undefined && body?.code !== null && !antigravityCodeIsOk(body.code)) {
     throw new Error(`Antigravity API error: ${body?.code}`);
   }
 
-  const groups = body?.response?.groups;
+  // Local Connect-RPC wraps the payload in `response`; the Cloud Code HTTP
+  // endpoint returns `groups` at the top level.
+  const groups = Array.isArray(body?.response?.groups)
+    ? body.response.groups
+    : Array.isArray(body?.groups)
+      ? body.groups
+      : null;
   if (!Array.isArray(groups) || !groups.length) {
     throw new Error("Could not parse Antigravity quota summary: no groups.");
   }
@@ -2727,7 +3023,10 @@ function normalizeAntigravityQuotaSummary(body) {
   // Map bucketId → window, regardless of which group they live in
   const makeWindow = (remainingFraction, resetTime) => {
     if (typeof remainingFraction !== "number") return null;
-    return buildWindow({ usedPercent: 100 - remainingFraction * 100, resetAt: resetTime || null });
+    return buildWindow({
+      usedPercent: Math.round((1 - remainingFraction) * 100),
+      resetAt: parseAntigravityDate(resetTime) || (typeof resetTime === "string" ? resetTime : null),
+    });
   };
 
   // Collect all buckets into a flat bucketId-keyed map
@@ -2761,7 +3060,7 @@ function normalizeAntigravityQuotaSummary(body) {
   };
 }
 
-async function probeAntigravityPort(port, csrfToken, { timeoutMs, requestFn, scheme = "https" } = {}) {
+async function probeAntigravityPort(port, csrfToken, { timeoutMs, requestFn, scheme = "https", signal } = {}) {
   try {
     await requestLocalJson({
       scheme,
@@ -2771,6 +3070,7 @@ async function probeAntigravityPort(port, csrfToken, { timeoutMs, requestFn, sch
       csrfToken,
       timeoutMs,
       requestFn,
+      signal,
     });
     return true;
   } catch (_error) {
@@ -2790,7 +3090,394 @@ function hasAntigravityInstallEvidence({ home } = {}) {
     });
 }
 
-async function fetchAntigravityLimits({ home, commandRunner, requestFn, fetchImpl = fetch, timeoutMs = 8000, nowMs = Date.now(), platform = process.platform } = {}) {
+function listAntigravityCredentialPaths(home) {
+  const geminiHome = path.join(home || os.homedir(), ".gemini");
+  return [
+    path.join(geminiHome, "jetski-standalone-oauth-token"),
+    path.join(geminiHome, "antigravity", "jetski-standalone-oauth-token"),
+    path.join(geminiHome, "antigravity", "antigravity-oauth-token"),
+    path.join(geminiHome, "antigravity-ide", "antigravity-oauth-token"),
+    path.join(geminiHome, "antigravity-cli", "antigravity-oauth-token"),
+  ];
+}
+
+function parseAntigravityExpiryMs(value) {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+    return value < 1e12 ? value * 1000 : value;
+  }
+  if (typeof value === "string" && value) {
+    const ms = Date.parse(value);
+    if (Number.isFinite(ms) && ms > 0) return ms;
+  }
+  return null;
+}
+
+function parseAntigravityCredentialPayload(raw) {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  let text = raw.trim();
+  if (text.startsWith("go-keyring-base64:")) {
+    try {
+      text = Buffer.from(text.slice("go-keyring-base64:".length), "base64").toString("utf8").trim();
+    } catch {
+      return null;
+    }
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+
+  const tokenObj = parsed.token && typeof parsed.token === "object" && !Array.isArray(parsed.token)
+    ? parsed.token
+    : parsed;
+  const accessToken = typeof tokenObj.access_token === "string" && tokenObj.access_token
+    ? tokenObj.access_token
+    : (typeof parsed.token === "string" && parsed.token ? parsed.token : null);
+  if (!accessToken) return null;
+  const refreshToken = typeof tokenObj.refresh_token === "string" && tokenObj.refresh_token
+    ? tokenObj.refresh_token
+    : (typeof parsed.refresh_token === "string" && parsed.refresh_token ? parsed.refresh_token : null);
+  return {
+    accessToken,
+    refreshToken,
+    expiryMs: parseAntigravityExpiryMs(
+      tokenObj.expiry ?? tokenObj.expiry_date ?? parsed.expiry ?? parsed.expiry_date,
+    ),
+    raw: parsed,
+  };
+}
+
+function isAntigravityCredentialFresh(creds, nowMs) {
+  return creds.expiryMs != null && creds.expiryMs > nowMs + ANTIGRAVITY_TOKEN_REFRESH_SKEW_MS;
+}
+
+function pickLatestAntigravityExpiry(candidates) {
+  let best = candidates[0];
+  for (let i = 1; i < candidates.length; i += 1) {
+    const expiry = candidates[i].expiryMs;
+    if (expiry != null && (best.expiryMs == null || expiry > best.expiryMs)) {
+      best = candidates[i];
+    }
+  }
+  return best;
+}
+
+function pickAntigravityCredentials(candidates, nowMs) {
+  if (candidates.length === 0) return null;
+  const fresh = candidates.filter((creds) => isAntigravityCredentialFresh(creds, nowMs));
+  if (fresh.length > 0) return pickLatestAntigravityExpiry(fresh);
+  const unknown = candidates.filter((creds) => creds.expiryMs == null);
+  if (unknown.length > 0) return unknown[0];
+  return pickLatestAntigravityExpiry(candidates);
+}
+
+function collectAntigravityFileCredentials({ home } = {}) {
+  const candidates = [];
+  for (const credPath of listAntigravityCredentialPaths(home)) {
+    try {
+      const parsed = parseAntigravityCredentialPayload(fs.readFileSync(credPath, "utf8"));
+      if (parsed) candidates.push({ ...parsed, source: "file", path: credPath });
+    } catch {
+      // missing or unreadable
+    }
+  }
+  return candidates;
+}
+
+function readAntigravityKeychainRaw({ securityRunner, timeoutMs = 2000 } = {}) {
+  const runner = typeof securityRunner === "function" ? securityRunner : cp.spawnSync;
+  if (runner === cp.spawnSync) {
+    if (process.platform !== "darwin" || !fs.existsSync(MACOS_SECURITY_BIN)) return null;
+  }
+  try {
+    const result = runner(
+      MACOS_SECURITY_BIN,
+      ["find-generic-password", "-s", "gemini", "-a", "antigravity", "-w"],
+      {
+        encoding: "utf8",
+        timeout: timeoutMs,
+        stdio: ["ignore", "pipe", "ignore"],
+      },
+    );
+    if (!result || result.error || result.status !== 0) return null;
+    const stdout = typeof result.stdout === "string"
+      ? result.stdout
+      : Buffer.isBuffer(result.stdout)
+        ? result.stdout.toString("utf8")
+        : "";
+    const trimmed = stdout.trim();
+    return trimmed || null;
+  } catch {
+    return null;
+  }
+}
+
+function loadAntigravityCredentials({
+  home,
+  platform = process.platform,
+  securityRunner,
+  nowMs = Date.now(),
+} = {}) {
+  const candidates = collectAntigravityFileCredentials({ home });
+  if (platform === "darwin" || typeof securityRunner === "function") {
+    const parsed = parseAntigravityCredentialPayload(readAntigravityKeychainRaw({ securityRunner }));
+    if (parsed) candidates.push({ ...parsed, source: "keychain", path: null });
+  }
+  return pickAntigravityCredentials(candidates, nowMs);
+}
+
+function persistAntigravityCredentials(creds, next, { nowMs = Date.now() } = {}) {
+  if (creds?.source !== "file" || !creds.path) return;
+  const expiresIn = Number.isFinite(next?.expiresIn) && next.expiresIn > 0 ? next.expiresIn : 3600;
+  const expiry = new Date(nowMs + expiresIn * 1000).toISOString();
+  try {
+    const payload = creds.raw && typeof creds.raw === "object" ? { ...creds.raw } : {};
+    if (payload.token && typeof payload.token === "object") {
+      payload.token = {
+        ...payload.token,
+        access_token: next.accessToken,
+        expiry,
+      };
+      if (next.refreshToken) payload.token.refresh_token = next.refreshToken;
+    } else {
+      payload.access_token = next.accessToken;
+      payload.expiry = expiry;
+      if (next.refreshToken) payload.refresh_token = next.refreshToken;
+    }
+    const tmpPath = `${creds.path}.${process.pid}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), { encoding: "utf8", mode: 0o600 });
+    fs.renameSync(tmpPath, creds.path);
+  } catch (_error) {}
+}
+
+async function refreshAntigravityAccessToken(refreshToken, { fetchImpl = fetch, signal } = {}) {
+  if (typeof refreshToken !== "string" || !refreshToken) {
+    const err = new Error(ANTIGRAVITY_AUTH_EXPIRED_MESSAGE);
+    err.code = "AUTH_EXPIRED";
+    throw err;
+  }
+  const res = await fetchImpl(ANTIGRAVITY_OAUTH_TOKEN_URL, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded",
+      Accept: "application/json",
+    },
+    body: new URLSearchParams({
+      client_id: ANTIGRAVITY_OAUTH_CLIENT_ID,
+      grant_type: "refresh_token",
+      refresh_token: refreshToken,
+    }),
+    signal,
+  });
+  if (!res.ok) {
+    const err = new Error(ANTIGRAVITY_AUTH_EXPIRED_MESSAGE);
+    err.code = "AUTH_EXPIRED";
+    throw err;
+  }
+  const json = await res.json();
+  if (typeof json?.access_token !== "string" || !json.access_token) {
+    throw new Error("Could not parse Antigravity token refresh response");
+  }
+  return {
+    accessToken: json.access_token,
+    refreshToken: typeof json.refresh_token === "string" && json.refresh_token
+      ? json.refresh_token
+      : refreshToken,
+    expiresIn: Number(json.expires_in),
+  };
+}
+
+async function resolveAntigravityAccessToken(creds, { fetchImpl = fetch, nowMs = Date.now(), forceRefresh = false, signal } = {}) {
+  const expired = creds.expiryMs != null && creds.expiryMs <= nowMs + ANTIGRAVITY_TOKEN_REFRESH_SKEW_MS;
+  if ((forceRefresh || expired || !creds.accessToken) && creds.refreshToken) {
+    const next = await refreshAntigravityAccessToken(creds.refreshToken, { fetchImpl, signal });
+    persistAntigravityCredentials(creds, next, { nowMs });
+    return next.accessToken;
+  }
+  if (!creds.accessToken) {
+    const err = new Error(ANTIGRAVITY_AUTH_EXPIRED_MESSAGE);
+    err.code = "AUTH_EXPIRED";
+    throw err;
+  }
+  return creds.accessToken;
+}
+
+function postAntigravityCloudCode(fetchImpl, url, accessToken, body, signal) {
+  return fetchImpl(url, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      "User-Agent": ANTIGRAVITY_USER_AGENT,
+    },
+    body: JSON.stringify(body ?? {}),
+    signal,
+  });
+}
+
+async function fetchAntigravityQuotaSummaryJson(fetchImpl, accessToken, signal) {
+  let lastError = null;
+  for (const url of ANTIGRAVITY_QUOTA_SUMMARY_URLS) {
+    try {
+      const res = await postAntigravityCloudCode(fetchImpl, url, accessToken, {}, signal);
+      if (res.status === 401 || res.status === 403) {
+        const err = new Error(ANTIGRAVITY_AUTH_EXPIRED_MESSAGE);
+        err.code = "AUTH_EXPIRED";
+        err.status = res.status;
+        throw err;
+      }
+      if (!res.ok) {
+        lastError = new Error(`Antigravity API error: HTTP ${res.status}`);
+        continue;
+      }
+      return await res.json();
+    } catch (error) {
+      if (error?.code === "AUTH_EXPIRED") throw error;
+      lastError = error;
+    }
+  }
+  throw lastError || new Error("Antigravity quota request failed.");
+}
+
+async function fetchAntigravityPlanLabel(fetchImpl, accessToken, signal) {
+  try {
+    const res = await postAntigravityCloudCode(fetchImpl, ANTIGRAVITY_LOAD_CODE_ASSIST_URL, accessToken, {
+      metadata: { ideType: "ANTIGRAVITY" },
+    }, signal);
+    if (!res.ok) return null;
+    const json = await res.json();
+    const paid = json?.paidTier;
+    if (typeof paid?.name === "string" && paid.name.trim()) return paid.name.trim();
+    if (typeof paid?.id === "string" && paid.id.trim()) return paid.id.trim();
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchAntigravityRemoteLimits({
+  home,
+  platform = process.platform,
+  securityRunner,
+  fetchImpl = fetch,
+  nowMs = Date.now(),
+  signal,
+  creds,
+} = {}) {
+  const resolvedCreds = creds !== undefined
+    ? creds
+    : loadAntigravityCredentials({ home, platform, securityRunner, nowMs });
+  if (!resolvedCreds) return null;
+
+  const loadWithToken = async (accessToken) => {
+    const payload = await fetchAntigravityQuotaSummaryJson(fetchImpl, accessToken, signal);
+    const windows = normalizeAntigravityQuotaSummary(payload);
+    const accountPlan = windows.account_plan || await fetchAntigravityPlanLabel(fetchImpl, accessToken, signal);
+    return {
+      configured: true,
+      error: null,
+      account_email: windows.account_email || null,
+      account_plan: accountPlan || null,
+      primary_window: windows.primary_window,
+      secondary_window: windows.secondary_window,
+      tertiary_window: windows.tertiary_window,
+      quaternary_window: windows.quaternary_window,
+    };
+  };
+
+  let accessToken = await resolveAntigravityAccessToken(resolvedCreds, { fetchImpl, nowMs, signal });
+  try {
+    return await loadWithToken(accessToken);
+  } catch (error) {
+    if (error?.code !== "AUTH_EXPIRED" || !resolvedCreds.refreshToken) throw error;
+    accessToken = await resolveAntigravityAccessToken(resolvedCreds, {
+      fetchImpl,
+      nowMs,
+      forceRefresh: true,
+      signal,
+    });
+    return await loadWithToken(accessToken);
+  }
+}
+
+function antigravityCredentialsNeedReauth(creds, { nowMs, remoteError } = {}) {
+  if (remoteError?.code === "AUTH_EXPIRED") return true;
+  return Boolean(
+    creds
+    && creds.expiryMs != null
+    && creds.expiryMs <= nowMs + ANTIGRAVITY_TOKEN_REFRESH_SKEW_MS,
+  );
+}
+
+function antigravityUnavailableResult({ home, nowMs, platform, securityRunner, remoteError, creds } = {}) {
+  const cached = readAntigravityLimitsCache({ home, nowMs });
+  const resolvedCreds = creds !== undefined
+    ? creds
+    : loadAntigravityCredentials({ home, platform, securityRunner, nowMs });
+  if (cached) {
+    return antigravityCredentialsNeedReauth(resolvedCreds, { nowMs, remoteError })
+      ? { ...cached, auth_action_required: "reauth" }
+      : cached;
+  }
+  if (!hasAntigravityInstallEvidence({ home }) && !resolvedCreds) {
+    return { configured: false };
+  }
+  if (remoteError) {
+    const raw = remoteError.message || "Unknown error";
+    const message = raw === "timeout" || /timed out/i.test(raw)
+      ? "Antigravity quota request timed out."
+      : raw;
+    return { configured: true, error: message };
+  }
+  if (resolvedCreds) {
+    return { configured: true, error: ANTIGRAVITY_AUTH_EXPIRED_MESSAGE };
+  }
+  return { configured: true, error: ANTIGRAVITY_NOT_RUNNING_MESSAGE };
+}
+
+/**
+ * `providerTimeoutMs` bounds the WHOLE serial chain — remote quota attempt, process
+ * scan, port scan, port probes and local RPCs — not any single call. Mirrors
+ * fetchArkCodingPlanLimits / the codex remaining-budget pattern: each step's timeout is
+ * clamped to what is left of the budget, and a step whose share has run out is skipped
+ * rather than issued, so the chain can never outrun the outer provider race and the
+ * disk-cache fallback still resolves inside it.
+ *
+ * Before this was budgeted, `timeoutMs` was used as a PER-CALL timeout while the call
+ * site passed it as a TOTAL budget: one 15s budget bought 15s remote + 4s ps + 4s lsof
+ * + 15s per probed port + 15s per local RPC (~83s for a single port).
+ */
+async function fetchAntigravityLimits({
+  home,
+  commandRunner,
+  requestFn,
+  fetchImpl = fetch,
+  providerTimeoutMs = DEFAULT_PROVIDER_TIMEOUT_MS,
+  nowMs = Date.now(),
+  platform = process.platform,
+  securityRunner,
+  signal,
+} = {}) {
+  const creds = loadAntigravityCredentials({ home, platform, securityRunner, nowMs });
+  const startedAtMs = performance.now();
+  // min(this step's ceiling, budget left after reserving the fallback guard).
+  // 0 means "no time left" — the caller must skip the call, not issue it.
+  const budgetedTimeoutMs = (stepCeilingMs) => {
+    if (!Number.isFinite(providerTimeoutMs) || providerTimeoutMs <= 0) return stepCeilingMs;
+    const guardMs = Math.min(
+      ANTIGRAVITY_BUDGET_GUARD_MS,
+      providerTimeoutMs * ANTIGRAVITY_BUDGET_GUARD_FRACTION,
+    );
+    const remainingMs = providerTimeoutMs - (performance.now() - startedAtMs);
+    const guardedMs = Math.floor(remainingMs - guardMs);
+    if (guardedMs <= 0) return 0;
+    return Math.min(stepCeilingMs, guardedMs);
+  };
+
   const finalize = (payload, normalizeOptions) => {
     const result = {
       configured: true,
@@ -2811,32 +3498,82 @@ async function fetchAntigravityLimits({ home, commandRunner, requestFn, fetchImp
     return result;
   };
 
-  try {
-    const processInfo = await detectAntigravityProcess({ commandRunner, platform });
-    if (!processInfo.configured) {
-      const cached = readAntigravityLimitsCache({ home, nowMs });
-      if (cached) return cached;
-      // No install evidence → user likely doesn't have Antigravity at all.
-      // Return configured:false so the card stays neutral (like other providers).
-      if (!hasAntigravityInstallEvidence({ home })) {
-        return { configured: false };
+  let remoteError = null;
+  const remoteTimeoutMs = budgetedTimeoutMs(ANTIGRAVITY_REMOTE_TIMEOUT_MS);
+  if (remoteTimeoutMs > 0) {
+    try {
+      const remote = await withProviderTimeout(
+        fetchAntigravityRemoteLimits({
+          home,
+          platform,
+          securityRunner,
+          fetchImpl,
+          nowMs,
+          signal,
+          creds,
+        }),
+        "Antigravity",
+        remoteTimeoutMs,
+      );
+      if (remote?.configured && !remote.error && hasAntigravityWindow(remote)) {
+        writeAntigravityLimitsCache(remote, { home, nowMs });
+        return remote;
       }
-      return { configured: true, error: "Antigravity IDE is not running. Launch Antigravity to see usage limits." };
+    } catch (error) {
+      remoteError = error;
+    }
+  }
+
+  try {
+    const processScanTimeoutMs = budgetedTimeoutMs(ANTIGRAVITY_PROCESS_SCAN_TIMEOUT_MS);
+    if (processScanTimeoutMs <= 0) {
+      throw new Error(ANTIGRAVITY_BUDGET_EXHAUSTED_MESSAGE);
+    }
+    const processInfo = await detectAntigravityProcess({
+      commandRunner,
+      platform,
+      timeoutMs: processScanTimeoutMs,
+      signal,
+    });
+    if (!processInfo.configured) {
+      return antigravityUnavailableResult({
+        home,
+        nowMs,
+        platform,
+        securityRunner,
+        remoteError,
+        creds,
+      });
     }
     if (processInfo.error) {
       return { configured: true, error: processInfo.error };
     }
-    const ports = await listAntigravityPorts(processInfo.pid, { commandRunner, platform });
+    const portScanTimeoutMs = budgetedTimeoutMs(ANTIGRAVITY_PROCESS_SCAN_TIMEOUT_MS);
+    if (portScanTimeoutMs <= 0) {
+      throw new Error(ANTIGRAVITY_BUDGET_EXHAUSTED_MESSAGE);
+    }
+    const ports = await listAntigravityPorts(processInfo.pid, {
+      commandRunner,
+      platform,
+      timeoutMs: portScanTimeoutMs,
+      signal,
+    });
     let workingPort = null;
     let workingScheme = "https";
+    // Each probe draws from the same budget, so a long port list cannot multiply it:
+    // once the guard is reached the loop stops and the cache fallback runs instead.
     for (const port of ports) {
-      if (await probeAntigravityPort(port, processInfo.csrfToken, { timeoutMs, requestFn })) {
+      const probeTimeoutMs = budgetedTimeoutMs(ANTIGRAVITY_LOCAL_REQUEST_TIMEOUT_MS);
+      if (probeTimeoutMs <= 0) break;
+      if (await probeAntigravityPort(port, processInfo.csrfToken, { timeoutMs: probeTimeoutMs, requestFn, signal })) {
         workingPort = port;
         break;
       }
       // agy CLI serves both HTTPS and HTTP; no CSRF needed
       if (!processInfo.csrfToken) {
-        if (await probeAntigravityPort(port, null, { timeoutMs, requestFn, scheme: "http" })) {
+        const httpProbeTimeoutMs = budgetedTimeoutMs(ANTIGRAVITY_LOCAL_REQUEST_TIMEOUT_MS);
+        if (httpProbeTimeoutMs <= 0) break;
+        if (await probeAntigravityPort(port, null, { timeoutMs: httpProbeTimeoutMs, requestFn, scheme: "http", signal })) {
           workingPort = port;
           workingScheme = "http";
           break;
@@ -2847,21 +3584,29 @@ async function fetchAntigravityLimits({ home, commandRunner, requestFn, fetchImp
       throw new Error("Antigravity port detection failed: no working API port found");
     }
 
-    try {
-      const quotaSummary = await requestLocalJson({
-        scheme: workingScheme,
-        port: workingPort,
-        path: "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary",
-        body: antigravityDefaultBody(),
-        csrfToken: processInfo.csrfToken,
-        timeoutMs,
-        requestFn,
-      });
-      return finalizeQuotaSummary(quotaSummary);
-    } catch (_quotaError) {
-      // quota summary not available (IDE servers return 404) → fall back to GetUserStatus
+    const quotaTimeoutMs = budgetedTimeoutMs(ANTIGRAVITY_LOCAL_REQUEST_TIMEOUT_MS);
+    if (quotaTimeoutMs > 0) {
+      try {
+        const quotaSummary = await requestLocalJson({
+          scheme: workingScheme,
+          port: workingPort,
+          path: "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary",
+          body: antigravityDefaultBody(),
+          csrfToken: processInfo.csrfToken,
+          timeoutMs: quotaTimeoutMs,
+          requestFn,
+          signal,
+        });
+        return finalizeQuotaSummary(quotaSummary);
+      } catch (_quotaError) {
+        // quota summary not available (IDE servers return 404) → fall back to GetUserStatus
+      }
     }
 
+    const userStatusTimeoutMs = budgetedTimeoutMs(ANTIGRAVITY_LOCAL_REQUEST_TIMEOUT_MS);
+    if (userStatusTimeoutMs <= 0) {
+      throw new Error(ANTIGRAVITY_BUDGET_EXHAUSTED_MESSAGE);
+    }
     try {
       const userStatus = await requestLocalJson({
         scheme: workingScheme,
@@ -2869,11 +3614,14 @@ async function fetchAntigravityLimits({ home, commandRunner, requestFn, fetchImp
         path: "/exa.language_server_pb.LanguageServerService/GetUserStatus",
         body: antigravityDefaultBody(),
         csrfToken: processInfo.csrfToken,
-        timeoutMs,
+        timeoutMs: userStatusTimeoutMs,
         requestFn,
+        signal,
       });
       return finalize(userStatus);
     } catch (primaryError) {
+      const configsTimeoutMs = budgetedTimeoutMs(ANTIGRAVITY_LOCAL_REQUEST_TIMEOUT_MS);
+      if (configsTimeoutMs <= 0) throw primaryError;
       const fallbackPort =
         Number.isFinite(processInfo.extensionPort) && processInfo.extensionPort > 0
           ? processInfo.extensionPort
@@ -2888,26 +3636,21 @@ async function fetchAntigravityLimits({ home, commandRunner, requestFn, fetchImp
         path: "/exa.language_server_pb.LanguageServerService/GetCommandModelConfigs",
         body: antigravityDefaultBody(),
         csrfToken: processInfo.csrfToken,
-        timeoutMs,
+        timeoutMs: configsTimeoutMs,
         requestFn,
+        signal,
       });
       return finalize(modelConfigs, { fallbackToConfigs: true });
     }
   } catch (error) {
-    const cached = readAntigravityLimitsCache({ home, nowMs });
-    if (cached) return cached;
-    // If there's no install evidence, this error is likely from a system that
-    // never had Antigravity — return neutral state like other providers.
-    if (!hasAntigravityInstallEvidence({ home })) {
-      return { configured: false };
-    }
-    const message = error?.message === "timeout"
-      ? "Antigravity quota request timed out."
-      : error?.message || "Unknown error";
-    return {
-      configured: true,
-      error: message,
-    };
+    return antigravityUnavailableResult({
+      home,
+      nowMs,
+      platform,
+      securityRunner,
+      remoteError: remoteError || error,
+      creds,
+    });
   }
 }
 
@@ -3009,11 +3752,13 @@ async function fetchUsageLimitsUncached({
 } = {}) {
   const nowMs = Date.now();
 
-  const [claudeToken, claudeSubscription, codexAuth] = await Promise.all([
-    Promise.resolve().then(() => readClaudeCodeAccessToken({ platform, securityRunner, home })),
+  const [claudeOauth, claudeSubscription, codexAuth] = await Promise.all([
+    Promise.resolve().then(() => readClaudeCodeOauthToken({ platform, securityRunner, home, nowMs })),
     Promise.resolve().then(() => detectClaudeCodeSubscriptionDetails({ platform, securityRunner, home })),
     readCodexAuthBundle({ home, env }),
   ]);
+  const claudeToken = claudeOauth?.accessToken || null;
+  const claudeTokenExpiresAtMs = claudeOauth?.expiresAtMs ?? null;
   const claudePlanType = claudeSubscription?.planType || null;
 
   // Match the official Codex CLI: prefer the access token's JWT expiry and refresh only
@@ -3052,7 +3797,9 @@ async function fetchUsageLimitsUncached({
 
   // Skip the upstream Claude call entirely while a 429 cooldown is active — calling again
   // just renews the penalty. The result handling below serves cache or a cooldown message.
-  const claudeRetryAtMs = claudeToken ? readClaudeRateLimitRetryAtMs({ home, nowMs }) : null;
+  const claudeRetryAtMs = claudeToken
+    ? readClaudeRateLimitRetryAtMs({ home, nowMs, tokenExpiresAtMs: claudeTokenExpiresAtMs })
+    : null;
   // Also avoid cross-process hammering after a recent successful read: embedded-server
   // restarts and background polls read the disk cache instead of spending another Claude
   // OAuth usage request. An explicit user refresh (refresh=1 → forceRefresh) punches
@@ -3063,7 +3810,7 @@ async function fetchUsageLimitsUncached({
     : null;
 
   const providerFetch = withFetchTimeout(fetchImpl, providerTimeoutMs);
-  const [claudeResult, codexResult, cursor, kimi, gemini, kiro, antigravity, copilot, grok, zcode, opencodeGo, qoder, qoderCn, codingPlan, claudeServiceStatus] = await Promise.all([
+  const [claudeResult, codexResult, cursor, kimi, gemini, kiro, antigravity, copilot, grok, zcode, opencodeGoRaw, qoder, qoderCn, codingPlan, agentPlan, commandCodeRaw, claudeServiceStatus] = await Promise.all([
     claudeToken && !freshClaudeCache && !claudeRetryAtMs
       ? withProviderTimeout(fetchClaudeUsageLimits(claudeToken, { fetchImpl: providerFetch, maxAttempts: 1 }), "Claude", providerTimeoutMs).then(
           (value) => ({ status: "fulfilled", value }),
@@ -3087,7 +3834,24 @@ async function fetchUsageLimitsUncached({
     withProviderTimeout(fetchGeminiLimits({ home, env, fetchImpl: providerFetch, commandRunner }), "Gemini", providerTimeoutMs)
       .catch((reason) => ({ configured: true, error: reason?.message || "Unknown error" })),
     fetchKiroLimits({ commandRunner, now, platform, home }),
-    fetchAntigravityLimits({ home, commandRunner, requestFn, fetchImpl: providerFetch, nowMs }),
+    // Antigravity's own budget keeps the serial chain inside providerTimeoutMs; this
+    // outer race is the enforcing backstop every other provider already has, and the
+    // signal makes a fired race actually kill the spawned scans and open sockets.
+    withAbortableProviderTimeout(
+      (signal) => fetchAntigravityLimits({
+        home,
+        commandRunner,
+        requestFn,
+        fetchImpl: providerFetch,
+        nowMs,
+        platform,
+        securityRunner,
+        providerTimeoutMs,
+        signal,
+      }),
+      "Antigravity",
+      providerTimeoutMs,
+    ).catch((reason) => ({ configured: true, error: reason?.message || "Unknown error" })),
     withProviderTimeout(fetchCopilotLimits({ home, env, fetchImpl: providerFetch, platform, securityRunner }), "GitHub Copilot", providerTimeoutMs)
       .catch((reason) => ({ configured: true, error: reason?.message || "Unknown error" })),
     withProviderTimeout(fetchGrokLimits({ home, env, fetchImpl: providerFetch }), "Grok Build", providerTimeoutMs)
@@ -3119,10 +3883,10 @@ async function fetchUsageLimitsUncached({
       "Qoder CN",
       providerTimeoutMs,
     ).catch((reason) => ({ configured: true, error: reason?.message || "Unknown error" })),
-    // Ark Coding Plan (火山方舟): subscription quota via the user's own
-    // arkcli binary. No token-consumption source — consumption for the
-    // compatible CLIs is already counted from their local files; this only
-    // surfaces the 5h/week/month quota percentages.
+    // Ark Coding Plan / Agent Plan (火山方舟): two parallel subscription
+    // products sharing the same arkcli binary. No token-consumption source —
+    // consumption for the compatible CLIs is already counted from their
+    // local files; these only surface the 5h/week/month quota percentages.
     withAbortableProviderTimeout(
       (signal) => fetchArkCodingPlanLimits({
         commandRunner,
@@ -3135,6 +3899,31 @@ async function fetchUsageLimitsUncached({
       "Ark Coding Plan",
       providerTimeoutMs,
     ).catch((reason) => ({ configured: true, error: reason?.message || "Unknown error" })),
+    withAbortableProviderTimeout(
+      (signal) => fetchArkAgentPlanLimits({
+        commandRunner,
+        home,
+        nowMs,
+        platform,
+        signal,
+        providerTimeoutMs,
+      }),
+      "Ark Agent Plan",
+      providerTimeoutMs,
+    ).catch((reason) => ({ configured: true, error: reason?.message || "Unknown error" })),
+    // CommandCode (commandcode.ai): official subscription windows (5h + weekly)
+    // from the CLI's own alpha endpoints, keyed by the apiKey the CLI stores in
+    // ~/.commandcode/auth.json (or COMMAND_CODE_API_KEY). No local fallback —
+    // window state lives server-side. fetchCommandcodeLimits throws on auth
+    // expiry so the assemble step below can flag auth_action_required. The
+    // outer race bounds the whole slot: without it three sequential per-request
+    // timeouts (whoami, then credits+subscriptions) could hold the aggregate
+    // ~2x longer than any sibling provider.
+    withProviderTimeout(fetchCommandcodeLimits({ home, env, fetchImpl: providerFetch }), "CommandCode", providerTimeoutMs)
+      .then(
+        (value) => ({ status: "fulfilled", value }),
+        (reason) => ({ status: "rejected", reason }),
+      ),
     // Public status-page probe (fail-soft, own 5-min cache in provider-status.js).
     // Only probed for configured accounts — without a token the Claude section
     // never renders, so the reading would have nowhere to go.
@@ -3182,13 +3971,21 @@ async function fetchUsageLimitsUncached({
     // surface an accurate "retry in ~Nm" message rather than the misleading hardcoded one.
     const reason = claudeResult?.reason;
     if (reason?.code === "RATE_LIMITED") {
-      writeClaudeRateLimitCooldown(reason.retryAfterSec, { home, nowMs });
+      writeClaudeRateLimitCooldown(reason.retryAfterSec, {
+        home,
+        nowMs,
+        tokenExpiresAtMs: claudeTokenExpiresAtMs,
+      });
     }
     const cached = readClaudeLimitsCache({ home, nowMs });
     if (cached) {
       claude = cached;
     } else {
-      const retryAtMs = readClaudeRateLimitRetryAtMs({ home, nowMs }) || claudeRetryAtMs;
+      const retryAtMs = readClaudeRateLimitRetryAtMs({
+        home,
+        nowMs,
+        tokenExpiresAtMs: claudeTokenExpiresAtMs,
+      }) || claudeRetryAtMs;
       claude = {
         configured: true,
         error: retryAtMs
@@ -3211,7 +4008,11 @@ async function fetchUsageLimitsUncached({
   // cool-down just armed by this cycle's 429 is included; a successful read above
   // cleared the file, so this is null in the happy path.
   if (claude.configured) {
-    const claudeCooldownMs = readClaudeRateLimitRetryAtMs({ home, nowMs });
+    const claudeCooldownMs = readClaudeRateLimitRetryAtMs({
+      home,
+      nowMs,
+      tokenExpiresAtMs: claudeTokenExpiresAtMs,
+    });
     if (claudeCooldownMs) {
       claude.retry_at = new Date(claudeCooldownMs).toISOString();
     }
@@ -3276,6 +4077,63 @@ async function fetchUsageLimitsUncached({
     }
   }
 
+  // OpenCode Go: persist last successful windows so a transient timeout/5xx
+  // (common on GFW-affected routes to opencode.ai) serves stale bars instead of
+  // a flashing "fetch failed". Mirrors Codex / Claude / Antigravity.
+  // Auth errors (401/403 invalid key, missing subscription, expired cookie) are
+  // actionable and must not be hidden behind stale cache — they carry
+  // `auth_error:true` from opencode-go-limits.js.
+  const opencodeGoIsAuthError =
+    Boolean(opencodeGoRaw?.auth_error) ||
+    (typeof opencodeGoRaw?.error === "string" &&
+      /Not signed in|auth cookie|Refresh the auth cookie|Failed to resolve Workspace ID.*401|Failed to resolve Workspace ID.*403/i.test(
+        opencodeGoRaw.error,
+      ));
+  let opencodeGo;
+  if (opencodeGoRaw && opencodeGoRaw.configured === false) {
+    opencodeGo = opencodeGoRaw;
+  } else if (opencodeGoIsAuthError) {
+    opencodeGo = opencodeGoRaw;
+  } else if (opencodeGoRaw?.subscription_status === "inactive") {
+    opencodeGo = opencodeGoRaw;
+  } else if (opencodeGoRaw && !opencodeGoRaw.error && hasOpencodeGoWindow(opencodeGoRaw)) {
+    opencodeGo = {
+      ...opencodeGoRaw,
+      stale: false,
+      cached_at: new Date(nowMs).toISOString(),
+    };
+    writeOpencodeGoLimitsCache(opencodeGo, { home, nowMs });
+  } else {
+    const cached = readOpencodeGoLimitsCache({ home, nowMs });
+    if (cached) {
+      opencodeGo = cached;
+    } else {
+      opencodeGo = opencodeGoRaw || { configured: true, error: "Unknown error" };
+    }
+  }
+
+  // CommandCode: official windows straight from the API — nothing to cache on
+  // disk beyond the shared 2-minute in-memory cache, so keep the assembly
+  // simple. A fulfilled `configured: false` means no apiKey found; a rejected
+  // fetch surfaced an auth-expired error the panel should act on.
+  let commandCodeObj;
+  if (commandCodeRaw?.status === "fulfilled") {
+    const value = commandCodeRaw.value;
+    commandCodeObj = value && value.configured === false
+      ? value
+      : { ...value, stale: false, cached_at: new Date(nowMs).toISOString() };
+  } else {
+    const reason = commandCodeRaw?.reason || null;
+    const authExpired = Boolean(
+      reason &&
+      (reason?.code === "AUTH_EXPIRED" ||
+        /token expired|run `cmd login`|Not authenticated/i.test(reason?.message || "")),
+    );
+    commandCodeObj = authExpired
+      ? { configured: true, error: reason?.message || "Unknown error", auth_action_required: "reauth" }
+      : { configured: true, error: reason?.message || "Unknown error" };
+  }
+
   const data = {
     fetched_at: new Date(nowMs).toISOString(),
     claude: withPlanLabel(claude, claudePlanType, "Claude"),
@@ -3293,9 +4151,14 @@ async function fetchUsageLimitsUncached({
     grok: withPlanLabel(grok, null, "Grok"),
     zcode: withPlanLabel(zcode, zcode.plan_label, "ZCode"),
     opencodeGo: withPlanLabel(opencodeGo, opencodeGo?.plan_label, "OpenCode Go"),
+    // CommandCode tiers are acronym brands (GOAT/Pro/Max) — the fetcher already
+    // maps plan ids to the CLI's exact display strings, so skip the shared
+    // Title-Case normalization ("Goat") and surface them as-is.
+    commandCode: commandCodeObj,
     qoder: withPlanLabel(qoder, qoder?.plan_label, "Qoder"),
     qoderCn: withPlanLabel(qoderCn, qoderCn?.plan_label, "Qoder CN"),
     codingPlan: withPlanLabel(codingPlan, codingPlan?.plan_label, "Ark Coding Plan"),
+    agentPlan: withPlanLabel(agentPlan, agentPlan?.plan_label, "Ark Agent Plan"),
   };
 
   for (const [providerName, provider] of Object.entries(data)) {
@@ -3336,14 +4199,19 @@ module.exports = {
   extractGeminiOauthClientCredentials,
   loadKimiCredentials,
   normalizeCursorUsageSummary,
+  normalizeCursorSandUsageStatus,
   normalizeGeminiQuotaResponse,
   normalizeKimiUsageResponse,
   parseKiroUsageOutput,
   readKiroCreditsSummary,
   fetchKiroLimits,
   normalizeAntigravityResponse,
+  normalizeAntigravityQuotaSummary,
+  loadAntigravityCredentials,
   parseListeningPorts,
   parseWindowsListeningPorts,
+  parseLinuxProcListeningPorts,
+  parseSsListeningPorts,
   listAntigravityPorts,
   detectAntigravityProcess,
   fetchAntigravityLimits,
@@ -3357,6 +4225,7 @@ module.exports = {
   fetchGrokLimits,
   fetchZcodeLimits,
   fetchOpencodeGoLimits,
+  fetchCommandcodeLimits,
   fetchQoderLimits,
   fetchQoderCnLimits,
 };

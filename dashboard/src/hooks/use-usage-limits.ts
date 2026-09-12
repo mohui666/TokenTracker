@@ -3,6 +3,7 @@ import { getUsageLimits } from "../lib/api";
 import { publishUsageLimitsPreloadState } from "../lib/dashboard-preload.js";
 import { LIMIT_ALERTS_PREF_KEY } from "./use-limit-alert-prefs";
 import { sendPredictiveLimitAlerts } from "../lib/limit-alerts.js";
+import { useLatestRequestGuard } from "./use-latest-request-guard";
 
 type CodexLimitWindow = {
   readonly used_percent: number;
@@ -49,12 +50,12 @@ interface UsageLimitsData {
   fetched_at: string;
   claude: { configured: boolean; error?: string | null; plan_label?: string | null; auth_action_required?: string | null; five_hour?: { utilization: number; resets_at?: string }; seven_day?: { utilization: number; resets_at?: string }; seven_day_opus?: { utilization: number; resets_at?: string } | null; extra_usage?: { is_enabled: boolean; monthly_limit?: number | null; used_credits?: number | null; currency?: string | null } | null };
   codex: CodexUsageLimits;
-  cursor: { configured: boolean; error?: string | null; plan_label?: string | null; membership_type?: string | null; primary_window?: { used_percent: number; reset_at?: string | null } | null; secondary_window?: { used_percent: number; reset_at?: string | null } | null; tertiary_window?: { used_percent: number; reset_at?: string | null } | null };
+  cursor: { configured: boolean; error?: string | null; plan_label?: string | null; membership_type?: string | null; primary_window?: { used_percent: number; reset_at?: string | null; limit_window_seconds?: number | null } | null; secondary_window?: { used_percent: number; reset_at?: string | null; limit_window_seconds?: number | null } | null; tertiary_window?: { used_percent: number; reset_at?: string | null; limit_window_seconds?: number | null } | null; quaternary_window?: { used_percent: number; reset_at?: string | null; limit_window_seconds?: number | null } | null };
   gemini: { configured: boolean; error?: string | null; plan_label?: string | null; account_email?: string | null; account_plan?: string | null; primary_window?: { used_percent: number; reset_at?: string | null } | null; secondary_window?: { used_percent: number; reset_at?: string | null } | null; tertiary_window?: { used_percent: number; reset_at?: string | null } | null };
   kimi: { configured: boolean; error?: string | null; plan_label?: string | null; membership_level?: string | null; subscription_type?: string | null; parallel_limit?: number | null; primary_window?: { used_percent: number; reset_at?: string | null } | null; secondary_window?: { used_percent: number; reset_at?: string | null } | null; tertiary_window?: { used_percent: number; reset_at?: string | null } | null };
   kiro: { configured: boolean; error?: string | null; plan_label?: string | null; plan_name?: string | null; primary_window?: { used_percent: number; reset_at?: string | null } | null; secondary_window?: { used_percent: number; reset_at?: string | null } | null };
   grok: { configured: boolean; error?: string | null; plan_label?: string | null; primary_window?: { used_percent: number; reset_at?: string | null } | null; secondary_window?: { used_percent: number; reset_at?: string | null } | null };
-  antigravity: { configured: boolean; error?: string | null; plan_label?: string | null; account_email?: string | null; account_plan?: string | null; cached?: boolean; cached_at?: string | null; primary_window?: { used_percent: number; reset_at?: string | null } | null; secondary_window?: { used_percent: number; reset_at?: string | null } | null; tertiary_window?: { used_percent: number; reset_at?: string | null } | null; quaternary_window?: { used_percent: number; reset_at?: string | null } | null };
+  antigravity: { configured: boolean; error?: string | null; plan_label?: string | null; auth_action_required?: string | null; account_email?: string | null; account_plan?: string | null; cached?: boolean; cached_at?: string | null; primary_window?: { used_percent: number; reset_at?: string | null } | null; secondary_window?: { used_percent: number; reset_at?: string | null } | null; tertiary_window?: { used_percent: number; reset_at?: string | null } | null; quaternary_window?: { used_percent: number; reset_at?: string | null } | null };
   zcode: { configured: boolean; error?: string | null; plan_label?: string | null; plan_id?: string | null; plan_kind?: string | null; primary_window?: { used_percent: number; reset_at?: string | null } | null; secondary_window?: { used_percent: number; reset_at?: string | null } | null; tertiary_window?: { used_percent: number; reset_at?: string | null } | null };
   opencodeGo: { configured: boolean; error?: string | null; plan_label?: string | null; source?: string | null; subscription_status?: "active" | "inactive" | "unknown" | null; primary_window?: { used_percent: number; reset_at?: string | null } | null; secondary_window?: { used_percent: number; reset_at?: string | null } | null; tertiary_window?: { used_percent: number; reset_at?: string | null } | null };
   qoder: {
@@ -69,6 +70,18 @@ interface UsageLimitsData {
     source?: string | null;
   };
   codingPlan: {
+    configured: boolean;
+    error?: string | null;
+    plan_label?: string | null;
+    primary_window?: { used_percent: number; reset_at?: string | null } | null;
+    secondary_window?: { used_percent: number; reset_at?: string | null } | null;
+    tertiary_window?: { used_percent: number; reset_at?: string | null } | null;
+    cached?: boolean;
+    stale?: boolean;
+    cached_at?: string | null;
+    source?: string | null;
+  };
+  agentPlan: {
     configured: boolean;
     error?: string | null;
     plan_label?: string | null;
@@ -105,6 +118,11 @@ export function useUsageLimits(options?: UseUsageLimitsOptions) {
   const [isLoading, setIsLoading] = useState(!hasInitialState);
   const initialRefresh = Boolean(options?.initialRefresh);
   const publishToPreloadCache = Boolean(options?.publishToPreloadCache);
+  // Mount/cache reads and an explicit refresh can overlap (for example when a
+  // user clicks Refresh while the dashboard's preload request is still
+  // resolving). Keep only the newest response. Without this guard a slower
+  // cache response can overwrite fresh limits fetched by the manual request.
+  const beginRequest = useLatestRequestGuard([]);
 
   useEffect(() => {
     if (!data || typeof window === "undefined") return;
@@ -124,31 +142,41 @@ export function useUsageLimits(options?: UseUsageLimitsOptions) {
   );
 
   const refresh = useCallback(async () => {
+    const isCurrent = beginRequest();
     try {
       const res = await getUsageLimits({ refresh: true });
+      if (!isCurrent()) return;
       const nextData = res && typeof res === "object" ? res as UsageLimitsData : null;
       setData(nextData);
       setError(null);
+      setIsLoading(false);
       publishSuccessfulState(nextData, "manual-refresh");
     } catch (err) {
+      if (!isCurrent()) return;
       setError((err as Error)?.message || String(err));
+      setIsLoading(false);
     }
-  }, [publishSuccessfulState]);
+  }, [beginRequest, publishSuccessfulState]);
 
   const refreshFromServerCache = useCallback(async () => {
+    const isCurrent = beginRequest();
     try {
       // Non-forcing read: serve from the server's cache rather than hitting
       // upstream providers, mirroring the mount fetch (forcing on every focus
       // is what tripped Claude's OAuth usage endpoint rate limit).
       const res = await getUsageLimits();
+      if (!isCurrent()) return;
       const nextData = res && typeof res === "object" ? res as UsageLimitsData : null;
       setData(nextData);
       setError(null);
+      setIsLoading(false);
       publishSuccessfulState(nextData, "page-load");
     } catch (err) {
+      if (!isCurrent()) return;
       setError((err as Error)?.message || String(err));
+      setIsLoading(false);
     }
-  }, [publishSuccessfulState]);
+  }, [beginRequest, publishSuccessfulState]);
 
   // Auto-refresh when the dashboard regains focus / becomes visible again —
   // same throttled pattern as use-usage-data.ts, so a left-open Limits page
@@ -174,29 +202,26 @@ export function useUsageLimits(options?: UseUsageLimitsOptions) {
 
   useEffect(() => {
     if (hasInitialState && !initialRefresh) return;
-    let cancelled = false;
+    const isCurrent = beginRequest();
     (async () => {
       try {
         // Mount fetch reads the server's cache (in-memory + disk-backed) rather than forcing
         // a live upstream call on every navigation — that repeated forcing is what tripped
         // Claude's OAuth usage endpoint rate limit. Only the manual refresh() forces upstream.
         const res = await getUsageLimits();
-        if (cancelled) return;
+        if (!isCurrent()) return;
         const nextData = res && typeof res === "object" ? res as UsageLimitsData : null;
         setData(nextData);
         setError(null);
         publishSuccessfulState(nextData, "page-load");
       } catch (err) {
-        if (cancelled) return;
+        if (!isCurrent()) return;
         setError((err as Error)?.message || String(err));
       } finally {
-        if (!cancelled) setIsLoading(false);
+        if (isCurrent()) setIsLoading(false);
       }
     })();
-    return () => {
-      cancelled = true;
-    };
-  }, [hasInitialState, initialRefresh, publishSuccessfulState]);
+  }, [beginRequest, hasInitialState, initialRefresh, publishSuccessfulState]);
 
   return { data, error, isLoading, refresh };
 }

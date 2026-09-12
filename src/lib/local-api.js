@@ -210,8 +210,12 @@ function normalizeQueueRow(row) {
   // non-zero billable usage (GitHub issue #106). Treat billing and usage as
   // orthogonal: bump billable up to total_tokens at read time so historical
   // queue.jsonl entries render correctly without requiring a file rewrite.
+  // Antigravity had the same symptom from e69e2746a (billable deleted during
+  // the O(N) refactoring, leaving 167 local rows with billable=0 until the
+  // parser fix). Apply the same read-time healing so upgraded installs show
+  // correct heatmap / rolling numbers without a queue rewrite.
   const sourceName = String(normalized.source || "").toLowerCase();
-  if (sourceName === "cursor") {
+  if (sourceName === "cursor" || sourceName === "antigravity") {
     const totalTokens = Number(normalized.total_tokens || 0);
     const billable = Number(normalized.billable_total_tokens || 0);
     if (totalTokens > 0 && billable < totalTokens) {
@@ -1005,7 +1009,6 @@ function runSyncCommand(extraEnv = {}, opts = {}) {
     const args = [TRACKER_BIN, "sync"];
     if (opts.auto === true) args.push("--auto");
     if (opts.background === true) args.push("--background");
-    if (opts.publishAccount === true) args.push("--publish-account");
     if (opts.allLocalSources === true) args.push("--all-local-sources");
     if (opts.drain === true) args.push("--drain");
     if (opts.waitForLock === true) args.push("--wait-for-lock");
@@ -1297,15 +1300,17 @@ function createLocalApiHandler({ queuePath }) {
         const auto = body.auto === true;
         const background =
           auto && (body.background === true || body.lightweight === true);
-        const publishAccount =
-          background && body.publishAccount === true;
         const allLocalSources = background && body.allLocalSources === true;
-        const result = await runSyncCommand({}, {
+        const extraEnv = {};
+        if (background && body.nativeOnlyWsl === true) {
+          extraEnv.TOKENTRACKER_WSL_MODE = "native-only";
+        }
+        const result = await runSyncCommand(extraEnv, {
           drain,
           auto,
           background,
-          publishAccount,
           allLocalSources,
+          waitForLock: !drain && (!background || allLocalSources),
         });
         try {
           const { resetUsageLimitsCache } = require("./usage-limits");
@@ -1605,6 +1610,8 @@ function createLocalApiHandler({ queuePath }) {
         ma.totals.cached_input_tokens += row.cached_input_tokens || 0;
         ma.totals.cache_creation_input_tokens += row.cache_creation_input_tokens || 0;
         ma.totals.reasoning_output_tokens += row.reasoning_output_tokens || 0;
+        ma.totals.total_cost_usd = Number(ma.totals.total_cost_usd || 0)
+          + (Number(row.total_cost_usd) || 0);
       }
 
       const sources = Array.from(bySource.values()).map((s) => {
@@ -2123,6 +2130,63 @@ function createLocalApiHandler({ queuePath }) {
         json(res, { ok: false, error: "Method Not Allowed" }, 405);
       } catch (error) {
         json(res, { ok: false, error: error?.message || "Pet operation failed" }, 400);
+      }
+      return true;
+    }
+
+    // --- subscription manager (manual billing plans, issue #460) ---
+    // User-entered renewal/expiry dates. Local-only store that lives next to
+    // queue.jsonl; distinct from usage-limits window resets and the
+    // auto-detected subscriptions in subscriptions.js.
+    if (p === "/functions/tokentracker-subscription-manager") {
+      const method = String(req.method || "GET").toUpperCase();
+      const manager = require("./subscription-manager");
+      const trackerDir = path.dirname(qp);
+      try {
+        if (method === "GET") {
+          json(res, { subscriptions: await manager.listSubscriptions({ trackerDir }) });
+          return true;
+        }
+        if (method === "POST") {
+          if (!isAuthorizedLocalMutation(req)) {
+            json(res, { ok: false, error: "Unauthorized" }, 401);
+            return true;
+          }
+          const body = await readJsonBody(req);
+          if (body?.action === "create") {
+            json(res, {
+              ok: true,
+              subscription: await manager.createSubscription({
+                trackerDir,
+                fields: body.subscription || body,
+              }),
+            });
+            return true;
+          }
+          if (body?.action === "update") {
+            json(res, {
+              ok: true,
+              subscription: await manager.updateSubscription({
+                trackerDir,
+                id: body.id,
+                fields: body.subscription || body,
+              }),
+            });
+            return true;
+          }
+          if (body?.action === "delete") {
+            json(res, {
+              ok: true,
+              ...(await manager.deleteSubscription({ trackerDir, id: body.id })),
+            });
+            return true;
+          }
+          json(res, { ok: false, error: "Unknown subscription-manager action" }, 400);
+          return true;
+        }
+        json(res, { ok: false, error: "Method Not Allowed" }, 405);
+      } catch (error) {
+        json(res, { ok: false, error: error?.message || "Subscription operation failed" }, 400);
       }
       return true;
     }

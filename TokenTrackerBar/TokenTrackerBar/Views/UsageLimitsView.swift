@@ -3,6 +3,7 @@ import AppKit
 
 struct UsageLimitsView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject private var settings = LimitsSettingsStore.shared
     @State private var showSettings = false
     /// Width of the widest visible row label; all label columns match it so
@@ -13,6 +14,7 @@ struct UsageLimitsView: View {
     /// to read its bars. A click toggle — not hover — so nothing reflows/jitters.
     @State private var explainingProvider: String?
     let limits: UsageLimitsResponse?
+    var subscriptions: [SubscriptionRecord] = []
 
     private static let rowColumnSpacing: CGFloat = 5
     private static let percentColumnWidth: CGFloat = 34
@@ -67,6 +69,33 @@ struct UsageLimitsView: View {
         label.map { "\(base) \($0)" } ?? base
     }
 
+    private var subscriptionByProvider: [String: SubscriptionRecord] {
+        guard settings.showSubscriptions else { return [:] }
+        let nowMs = Date().timeIntervalSince1970 * 1000.0
+        var map: [String: SubscriptionRecord] = [:]
+        for sub in subscriptions {
+            guard let provider = sub.provider, !provider.isEmpty else { continue }
+            guard let endMs = SubscriptionCycle.parseDateMs(sub.nextBillingAt) else { continue }
+            guard sub.provider != nil else { continue }
+            let existing = map[provider]
+            if existing == nil {
+                map[provider] = sub
+                continue
+            }
+            guard let existingEnd = SubscriptionCycle.parseDateMs(existing!.nextBillingAt) else {
+                map[provider] = sub
+                continue
+            }
+            let upcoming = endMs > nowMs
+            let existingUpcoming = existingEnd > nowMs
+            if (upcoming && (!existingUpcoming || existingEnd > endMs)) ||
+               (!upcoming && !existingUpcoming && endMs > existingEnd) {
+                map[provider] = sub
+            }
+        }
+        return map
+    }
+
     private func buildVisibleGroups(_ limits: UsageLimitsResponse) -> [AnyView] {
         var groups: [AnyView] = []
 
@@ -107,6 +136,10 @@ struct UsageLimitsView: View {
                 if let opencodeGo = limits.opencodeGo, opencodeGo.configured, opencodeGo.error == nil {
                     groups.append(AnyView(toolSection(id: id, title: planTitle("OpenCode Go", opencodeGo.planLabel), assetName: "OpenCodeLogo", toolName: "OpenCode Go", specs: opencodeGoSpecs(opencodeGo))))
                 }
+            case "commandCode":
+                if let commandCode = limits.commandCode, commandCode.configured, commandCode.error == nil {
+                    groups.append(AnyView(toolSection(id: id, title: planTitle("Command Code", commandCode.planLabel), assetName: "CommandCodeLogo", toolName: "Command Code", specs: commandCodeSpecs(commandCode), updatedAtISO: commandCode.cachedAt, isStale: commandCode.stale ?? false)))
+                }
             case "qoder":
                 if let qoder = limits.qoder, qoder.configured, qoder.error == nil {
                     groups.append(AnyView(toolSection(id: id, title: planTitle("Qoder", qoder.planLabel), assetName: "QoderLogo", toolName: "Qoder", specs: qoderSpecs(qoder), updatedAtISO: qoder.cachedAt, isStale: qoder.stale ?? false)))
@@ -118,6 +151,10 @@ struct UsageLimitsView: View {
             case "codingPlan":
                 if let codingPlan = limits.codingPlan, codingPlan.configured, codingPlan.error == nil {
                     groups.append(AnyView(toolSection(id: id, title: planTitle("Ark Coding Plan", codingPlan.planLabel), assetName: "VolcanoArkLogo", toolName: "Ark Coding Plan", specs: codingPlanSpecs(codingPlan), updatedAtISO: codingPlan.cachedAt, isStale: codingPlan.stale ?? false)))
+                }
+            case "agentPlan":
+                if let agentPlan = limits.agentPlan, agentPlan.configured, agentPlan.error == nil {
+                    groups.append(AnyView(toolSection(id: id, title: planTitle("Ark Agent Plan", agentPlan.planLabel), assetName: "VolcanoArkLogo", toolName: "Ark Agent Plan", specs: agentPlanSpecs(agentPlan), updatedAtISO: agentPlan.cachedAt, isStale: agentPlan.stale ?? false)))
                 }
             default:
                 break
@@ -157,6 +194,7 @@ struct UsageLimitsView: View {
         )
         let updatedAt = resetDate(iso: updatedAtISO ?? limits?.fetchedAt)
         let retryAt = resetDate(iso: retryAtISO)
+        let subscription = subscriptionByProvider[id]
         return VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 5) {
                 if let assetName {
@@ -166,15 +204,26 @@ struct UsageLimitsView: View {
                 Text(title)
                     .font(.system(.caption, design: .default))
                     .modifier(FontWeightModifier(weight: .medium))
+                if let sub = subscription {
+                    Image(systemName: sub.autoRenew ? "infinity" : "clock")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(sub.autoRenew ? Color.accentColor : Color.secondary)
+                        .help(sub.autoRenew ? Strings.subscriptionAutoRenewBadge : Strings.subscriptionStopsBadge)
+                        .accessibilityLabel(sub.autoRenew ? Strings.subscriptionAutoRenewBadge : Strings.subscriptionStopsBadge)
+                }
                 if let titleSuffix {
                     Text(titleSuffix)
                         .font(.system(.caption2, design: .default))
                         .foregroundStyle(.tertiary)
                 }
+                Spacer()
             }
             VStack(spacing: 4) {
                 ForEach(specs) { spec in
                     limitRow(label: spec.label, pct: spec.pct, reset: spec.resetText, toolName: toolName, windowSeconds: spec.windowSeconds, resetDate: spec.resetDate)
+                }
+                if let sub = subscription {
+                    subscriptionRow(for: sub)
                 }
             }
             if !resetRows.isEmpty || resetStatus != nil {
@@ -321,6 +370,14 @@ struct UsageLimitsView: View {
                 iso: w.resetAt
             ))
         }
+        if let w = c.quaternaryWindow {
+            s.append(makeSpec(
+                Strings.cursorGrokBotLabel,
+                w.usedPercent,
+                windowSeconds: w.limitWindowSeconds,
+                iso: w.resetAt
+            ))
+        }
         return s
     }
 
@@ -378,6 +435,13 @@ struct UsageLimitsView: View {
         return s
     }
 
+    private func commandCodeSpecs(_ c: CommandCodeLimits) -> [LimitWindowSpec] {
+        var s: [LimitWindowSpec] = []
+        if let w = c.primaryWindow { s.append(makeSpec("5h", w.usedPercent, windowSeconds: 5 * 3600, iso: w.resetAt)) }
+        if let w = c.secondaryWindow { s.append(makeSpec("Weekly", w.usedPercent, windowSeconds: 7 * 86400, iso: w.resetAt)) }
+        return s
+    }
+
     private func qoderSpecs(_ q: QoderLimits) -> [LimitWindowSpec] {
         var specs: [LimitWindowSpec] = []
         if let window = q.primaryWindow {
@@ -394,6 +458,14 @@ struct UsageLimitsView: View {
         if let w = c.primaryWindow { specs.append(makeSpec("5h", w.usedPercent, windowSeconds: 5 * 3600, iso: w.resetAt)) }
         if let w = c.secondaryWindow { specs.append(makeSpec("Weekly", w.usedPercent, windowSeconds: 7 * 86400, iso: w.resetAt)) }
         if let w = c.tertiaryWindow { specs.append(makeSpec("Monthly", w.usedPercent, iso: w.resetAt)) }
+        return specs
+    }
+
+    private func agentPlanSpecs(_ a: AgentPlanLimits) -> [LimitWindowSpec] {
+        var specs: [LimitWindowSpec] = []
+        if let w = a.primaryWindow { specs.append(makeSpec("5h", w.usedPercent, windowSeconds: 5 * 3600, iso: w.resetAt)) }
+        if let w = a.secondaryWindow { specs.append(makeSpec("Weekly", w.usedPercent, windowSeconds: 7 * 86400, iso: w.resetAt)) }
+        if let w = a.tertiaryWindow { specs.append(makeSpec("Monthly", w.usedPercent, iso: w.resetAt)) }
         return specs
     }
 
@@ -473,7 +545,7 @@ struct UsageLimitsView: View {
                 pacePercent: pacePercent,
                 paceOver: paceOver
             )
-            .animation(.easeOut(duration: 0.5), value: displayValue)
+            .animation(reduceMotion ? .none : .easeOut(duration: 0.5), value: displayValue)
 
             Text(displayPercentLabel(displayValue))
                 .font(.system(.caption, design: .monospaced))
@@ -491,6 +563,56 @@ struct UsageLimitsView: View {
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(accessibilityLabel)
+    }
+
+    private func subscriptionRow(for subscription: SubscriptionRecord) -> some View {
+        let nowMs = Date().timeIntervalSince1970 * 1000.0
+        guard let view = SubscriptionCycle.cycleView(subscription: subscription, nowMs: nowMs) else {
+            return AnyView(EmptyView())
+        }
+        let isNearExpiry = !view.expired && view.endMs - nowMs <= 3 * 86400000
+        let fillColor: Color = view.expired ? .red : (isNearExpiry ? .orange : .blue)
+        let rawPct = view.progress * 100.0
+        let displayPct = view.expired ? 100.0 : (settings.displayMode == .remaining ? 100.0 - rawPct : rawPct)
+        let clampedPct = max(0, min(100, displayPct))
+        let rounded = Int(clampedPct.rounded())
+        let percentLabel: String = (clampedPct > 0 && rounded == 0) ? "<1%" : "\(rounded)%"
+        let remaining = SubscriptionCycle.remainingLabel(endMs: view.endMs, nowMs: nowMs)
+        let a11y = "\(Strings.subscriptionLabel) \(percentLabel) \(remaining)"
+        return AnyView(
+            HStack(spacing: Self.rowColumnSpacing) {
+                Text(Strings.subscriptionLabel)
+                    .font(.system(.caption, design: .default))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .background(GeometryReader { proxy in
+                        Color.clear.preference(key: LimitLabelWidthKey.self, value: proxy.size.width)
+                    })
+                    .frame(width: labelColumnWidth > 0 ? labelColumnWidth : nil, alignment: .leading)
+
+                UsageLimitBar(
+                    percent: clampedPct,
+                    fillColor: fillColor,
+                    pacePercent: nil,
+                    paceOver: false
+                )
+
+                Text(percentLabel)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .frame(width: Self.percentColumnWidth, alignment: .trailing)
+
+                Text(remaining)
+                    .font(.system(.caption2, design: .default))
+                    .monospacedDigit()
+                    .foregroundStyle(view.expired ? AnyShapeStyle(Color.red) : AnyShapeStyle(.tertiary))
+                    .frame(width: Self.relativeResetColumnWidth, alignment: .trailing)
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(a11y)
+        )
     }
 
     private func resetSection(rows: [CodexResetRowSpec], status: String?) -> some View {
@@ -607,7 +729,7 @@ struct UsageLimitsView: View {
     @ViewBuilder
     private func brandIcon(_ name: String) -> some View {
         switch name {
-        case "CursorLogo", "KimiLogo", "KiroLogo", "GrokLogo", "CopilotLogo", "ZcodeLogo", "OpenCodeLogo", "QoderLogo", "QoderCnLogo", "VolcanoArkLogo":
+        case "CursorLogo", "KimiLogo", "KiroLogo", "GrokLogo", "CopilotLogo", "ZcodeLogo", "OpenCodeLogo", "CommandCodeLogo", "QoderLogo", "QoderCnLogo", "VolcanoArkLogo":
             let filename: String = {
                 switch name {
                 case "CursorLogo": return "cursor.svg"
@@ -616,6 +738,7 @@ struct UsageLimitsView: View {
                 case "GrokLogo": return "grok.svg"
                 case "ZcodeLogo": return "zcode.svg"
                 case "OpenCodeLogo": return "opencode.svg"
+                case "CommandCodeLogo": return "commandcode.svg"
                 case "QoderLogo": return "qoder.svg"
                 case "QoderCnLogo": return "qoder-cn.svg"
                 case "VolcanoArkLogo": return "volcano-ark.svg"

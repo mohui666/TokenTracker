@@ -45,10 +45,12 @@ internal sealed class DashboardWindow : Window
     // empty regions rendered black. Drop-in API-compatible replacement.
     // AllowExternalDrop must be off: windowless (DirectComposition) hosting does not
     // support external drag-drop and throws on initialization otherwise.
-    private readonly WebView2CompositionControl _webView = new() { AllowExternalDrop = false };
+    private WebView2CompositionControl _webView = CreateWebViewControl();
     private readonly ServerManager _server;
     private bool _coreReady;
     private bool _exiting;
+    private Task? _initializationTask;
+    private bool _recoveryInFlight;
     private nint _hwnd;
     private string _pendingPathAndQuery = "/?app=1";
 
@@ -63,6 +65,12 @@ internal sealed class DashboardWindow : Window
 
     public event Action? PetSettingsRequested;
     public event Action<string, string?>? PetSettingChanged;
+    /// <summary>Raised when the dashboard asks for the native settings snapshot.</summary>
+    public event Action? NativeSettingsRequested;
+    /// <summary>Raised when the dashboard changes a native setting.</summary>
+    public event Action<string, object?>? NativeSettingChanged;
+    /// <summary>Raised when the dashboard invokes a native action.</summary>
+    public event Action<string>? NativeActionRequested;
     public event Action<string, string>? NotificationRequested;
     public event Action<DashboardWindow>? ReleasedForIdle;
 
@@ -111,7 +119,7 @@ internal sealed class DashboardWindow : Window
         // BACKGROUND_COLOR=0 env var in InitializeWebViewAsync instead.
         Content = _webView;
 
-        Loaded += async (_, _) => await InitializeWebViewAsync();
+        Loaded += OnLoaded;
         StateChanged += (_, _) =>
         {
             SyncMaxGlyph();
@@ -137,6 +145,24 @@ internal sealed class DashboardWindow : Window
         };
         KeyDown += (_, e) => { if (e.Key == System.Windows.Input.Key.Escape) Close(); };
         _server.StatusChanged += OnServerStatusChanged;
+    }
+
+    private static WebView2CompositionControl CreateWebViewControl() =>
+        new() { AllowExternalDrop = false };
+
+    private async void OnLoaded(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            await InitializeWebViewAsync();
+        }
+        catch (Exception ex)
+        {
+            // WPF async event handlers are async-void. Never let a WebView2 runtime,
+            // profile, or GPU initialization failure escape to the dispatcher and
+            // terminate the tray host; the retry path below is deliberately bounded.
+            Log($"webview initialization failed: {ex}");
+        }
     }
 
     private static System.Windows.Media.ImageSource? LoadWindowIcon()
@@ -207,7 +233,76 @@ internal sealed class DashboardWindow : Window
 
     // ── WebView2 ───────────────────────────────────────────────────────
 
-    private async Task InitializeWebViewAsync()
+    private Task InitializeWebViewAsync()
+    {
+        if (_coreReady) return Task.CompletedTask;
+        // Loaded can be raised more than once and a process-failure recovery can race
+        // with a pending initialization. Share the same task so only one WebView2
+        // environment is created at a time.
+        if (_initializationTask is { } pending) return pending;
+
+        // Publish the task before starting the retry routine. The WebView2 APIs can
+        // complete synchronously (especially with a warm profile); starting the
+        // routine first would let its cleanup run before the field was assigned,
+        // leaving a completed task cached forever and blocking recovery.
+        var completion = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var task = completion.Task;
+        _initializationTask = task;
+        _ = RunWebViewInitializationAsync(task, completion);
+        return task;
+    }
+
+    private async Task InitializeWebViewWithRetryAsync()
+    {
+        Exception? lastError = null;
+        for (var attempt = 1; attempt <= 3; attempt++)
+        {
+            try
+            {
+                await InitializeWebViewCoreAsync();
+                return;
+            }
+            catch (Exception ex) when (attempt < 3)
+            {
+                lastError = ex;
+                Log($"webview initialization attempt {attempt} failed: {ex.Message}");
+                ReplaceWebViewControl();
+                await Task.Delay(TimeSpan.FromMilliseconds(300 * attempt));
+            }
+            catch (Exception ex)
+            {
+                lastError = ex;
+                Log($"webview initialization attempt {attempt} failed: {ex.Message}");
+            }
+        }
+
+        throw new InvalidOperationException(
+            "WebView2 could not be initialized after three attempts.", lastError);
+    }
+
+    private async Task RunWebViewInitializationAsync(
+        Task identity, TaskCompletionSource<bool> completion)
+    {
+        try
+        {
+            await InitializeWebViewWithRetryAsync();
+            completion.TrySetResult(true);
+        }
+        catch (Exception ex)
+        {
+            completion.TrySetException(ex);
+        }
+        finally
+        {
+            // A recovery can replace this task while the previous one unwinds;
+            // never clear the replacement task by identity accident.
+            if (ReferenceEquals(_initializationTask, identity))
+                _initializationTask = null;
+        }
+    }
+
+    private async Task InitializeWebViewCoreAsync()
     {
         if (_coreReady) return;
 
@@ -249,6 +344,26 @@ internal sealed class DashboardWindow : Window
         core.Settings.AreDefaultContextMenusEnabled = false;
         core.Settings.IsStatusBarEnabled = false;
 
+        core.ProcessFailed += (_, e) =>
+        {
+            Log($"webview process failed kind={e.ProcessFailedKind}");
+            // WebView2 reports renderer unresponsiveness repeatedly while a busy
+            // page catches up. Recreating the control for that transient signal would
+            // make the dashboard flicker and discard in-flight navigation; reserve
+            // recovery for processes that actually exited.
+            if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessUnresponsive)
+                return;
+            if (_exiting || _recoveryInFlight) return;
+            try
+            {
+                Dispatcher.BeginInvoke(new Action(() => _ = RecoverWebViewAsync()));
+            }
+            catch
+            {
+                // The dispatcher may already be shutting down.
+            }
+        };
+
         // Open target=_blank / external links in the system browser, not a popup WebView.
         core.NewWindowRequested += (_, e) =>
         {
@@ -271,8 +386,17 @@ internal sealed class DashboardWindow : Window
 
         core.NavigationCompleted += async (_, _) =>
         {
-            try { Log($"nav completed uri={_webView.CoreWebView2.Source}"); } catch { }
-            await ApplyNativeChromeAsync();
+            try
+            {
+                Log($"nav completed uri={_webView.CoreWebView2.Source}");
+                await ApplyNativeChromeAsync();
+            }
+            catch (Exception ex)
+            {
+                // Navigation callbacks are async-void event handlers too. A page
+                // transition must never bring down the native tray process.
+                Log($"navigation completion handler failed: {ex.Message}");
+            }
         };
 
         // SPA route changes (history.pushState) don't raise NavigationCompleted; this
@@ -296,7 +420,24 @@ internal sealed class DashboardWindow : Window
                 {
                     using var doc = JsonDocument.Parse(msg);
                     if (!doc.RootElement.TryGetProperty("type", out var t)) return;
-                    if (t.GetString() == "nativeSetting"
+                    if (t.GetString() == "getSettings")
+                    {
+                        NativeSettingsRequested?.Invoke();
+                    }
+                    else if (t.GetString() == "setSetting"
+                             && doc.RootElement.TryGetProperty("key", out var settingKey)
+                             && doc.RootElement.TryGetProperty("value", out var settingValue))
+                    {
+                        if (settingKey.GetString() is { } key)
+                            NativeSettingChanged?.Invoke(key, JsonValueToObject(settingValue));
+                    }
+                    else if (t.GetString() == "action"
+                             && doc.RootElement.TryGetProperty("name", out var actionName)
+                             && actionName.GetString() is { } name)
+                    {
+                        NativeActionRequested?.Invoke(name);
+                    }
+                    else if (t.GetString() == "nativeSetting"
                              && doc.RootElement.TryGetProperty("key", out var k)
                              && doc.RootElement.TryGetProperty("value", out var v))
                     {
@@ -417,6 +558,63 @@ internal sealed class DashboardWindow : Window
             Dispatcher.BeginInvoke(new Action(() => NavigateWhenServerReady(_pendingPathAndQuery)));
         }
         catch { /* window is closing */ }
+    }
+
+    private void ReplaceWebViewControl()
+    {
+        if (_exiting) return;
+        _coreReady = false;
+        var old = _webView;
+        Content = null;
+        try { old.Dispose(); } catch { }
+        _webView = CreateWebViewControl();
+        Content = _webView;
+        _webView.Visibility = WindowState == WindowState.Minimized
+            ? Visibility.Collapsed
+            : Visibility.Visible;
+    }
+
+    private async Task RecoverWebViewAsync()
+    {
+        if (_exiting || _recoveryInFlight) return;
+        _recoveryInFlight = true;
+        try
+        {
+            Log("recovering WebView2 after process failure");
+            ReplaceWebViewControl();
+            await InitializeWebViewAsync();
+            NavigateWhenServerReady(_pendingPathAndQuery);
+            Log("WebView2 recovery completed");
+        }
+        catch (Exception ex)
+        {
+            // Keep the window/tray alive even when the runtime itself is unavailable;
+            // the next dashboard open can trigger a fresh recovery attempt.
+            Log($"WebView2 recovery failed: {ex.Message}");
+        }
+        finally
+        {
+            _recoveryInFlight = false;
+        }
+    }
+
+    /// <summary>
+    /// Recover a WebView2 disposal race reported by the shared WPF dispatcher.
+    /// Returns false when this window is already closing or hidden, allowing the
+    /// central exception policy to leave an unrelated exception unhandled.
+    /// </summary>
+    internal bool RecoverFromDispatcherException(Exception exception)
+    {
+        if (_exiting || !IsVisible) return false;
+        try
+        {
+            Dispatcher.BeginInvoke(new Action(() => _ = RecoverWebViewAsync()));
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private void NavigateWhenServerReady(string pathAndQuery)
@@ -599,6 +797,33 @@ internal sealed class DashboardWindow : Window
         "})();";
 
     // ── Public API ─────────────────────────────────────────────────────
+
+    /// <summary>Push the native settings snapshot to the dashboard WebView.</summary>
+    public void PushNativeSettings(object settings)
+    {
+        if (!_coreReady) return;
+        var json = JsonSerializer.Serialize(settings);
+        try
+        {
+            _ = _webView.CoreWebView2.ExecuteScriptAsync(
+                $"window.dispatchEvent(new CustomEvent('native:settings', {{detail:{json}}}));");
+        }
+        catch { /* page is navigating */ }
+    }
+
+    private static object? JsonValueToObject(JsonElement value)
+    {
+        return value.ValueKind switch
+        {
+            JsonValueKind.True => true,
+            JsonValueKind.False => false,
+            JsonValueKind.Number when value.TryGetInt64(out var integer) => integer,
+            JsonValueKind.Number when value.TryGetDouble(out var number) => number,
+            JsonValueKind.String => value.GetString(),
+            JsonValueKind.Null or JsonValueKind.Undefined => null,
+            _ => value.GetRawText(),
+        };
+    }
 
     /// <summary>Show the dashboard, bringing an already-open window to the front.</summary>
     public void ShowDashboard()

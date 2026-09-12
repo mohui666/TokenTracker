@@ -421,6 +421,39 @@ enum WidgetSnapshotWriter {
             }
         }
 
+        // OpenCode Go
+        if let opencodeGo = limits.opencodeGo, opencodeGo.configured {
+            if let w = opencodeGo.primaryWindow {
+                out.append(LimitProvider(source: "opencodeGo", label: "OpenCode Go",
+                                         fraction: w.usedPercent / 100.0,
+                                         resetsAt: parseISO(w.resetAt)))
+            }
+            if let w = opencodeGo.secondaryWindow {
+                out.append(LimitProvider(source: "opencodeGo", label: "OpenCode Go · Weekly",
+                                         fraction: w.usedPercent / 100.0,
+                                         resetsAt: parseISO(w.resetAt)))
+            }
+            if let w = opencodeGo.tertiaryWindow {
+                out.append(LimitProvider(source: "opencodeGo", label: "OpenCode Go · Monthly",
+                                         fraction: w.usedPercent / 100.0,
+                                         resetsAt: parseISO(w.resetAt)))
+            }
+        }
+
+        // Command Code
+        if let commandCode = limits.commandCode, commandCode.configured {
+            if let w = commandCode.primaryWindow {
+                out.append(LimitProvider(source: "commandCode", label: "Command Code",
+                                         fraction: w.usedPercent / 100.0,
+                                         resetsAt: parseISO(w.resetAt)))
+            }
+            if let w = commandCode.secondaryWindow {
+                out.append(LimitProvider(source: "commandCode", label: "Command Code · Weekly",
+                                         fraction: w.usedPercent / 100.0,
+                                         resetsAt: parseISO(w.resetAt)))
+            }
+        }
+
         // GitHub Copilot
         if let copilot = limits.copilot, copilot.configured {
             if let w = copilot.primaryWindow {

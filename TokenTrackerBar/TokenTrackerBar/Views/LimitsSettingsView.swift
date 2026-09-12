@@ -28,6 +28,7 @@ struct LimitsSettingsView: View {
                 .toggleStyle(.switch)
                 .controlSize(.mini)
                 .labelsHidden()
+                .accessibilityLabel(Strings.limitDisplayModeRemaining)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
@@ -46,6 +47,7 @@ struct LimitsSettingsView: View {
                     .toggleStyle(.switch)
                     .controlSize(.mini)
                     .labelsHidden()
+                    .accessibilityLabel(Strings.toastOnResetLabel)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
@@ -59,6 +61,24 @@ struct LimitsSettingsView: View {
                     .toggleStyle(.switch)
                     .controlSize(.mini)
                     .labelsHidden()
+                    .accessibilityLabel(Strings.confettiOnResetLabel)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+
+            HStack(spacing: 10) {
+                Text(Strings.showSubscriptionsLabel)
+                    .font(.system(.body, design: .default))
+                    .foregroundStyle(.primary)
+                Spacer()
+                Toggle("", isOn: Binding(
+                    get: { store.showSubscriptions },
+                    set: { store.setShowSubscriptionsFromMenu($0) }
+                ))
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                    .labelsHidden()
+                    .accessibilityLabel(Strings.showSubscriptionsLabel)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
@@ -108,6 +128,7 @@ struct LimitsSettingsView: View {
             .toggleStyle(.switch)
             .controlSize(.mini)
             .labelsHidden()
+            .accessibilityLabel(LimitsSettingsStore.displayNames[id] ?? id)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
@@ -126,7 +147,7 @@ struct LimitsSettingsView: View {
     @ViewBuilder
     private func providerIcon(id: String) -> some View {
         switch id {
-        case "cursor", "kimi", "kiro", "grok", "copilot", "zcode", "opencodeGo", "qoder", "qoderCn", "codingPlan":
+        case "cursor", "kimi", "kiro", "grok", "copilot", "zcode", "opencodeGo", "commandCode", "qoder", "qoderCn", "codingPlan", "agentPlan":
             let filename: String = {
                 switch id {
                 case "cursor": return "cursor.svg"
@@ -135,9 +156,11 @@ struct LimitsSettingsView: View {
                 case "grok": return "grok.svg"
                 case "zcode": return "zcode.svg"
                 case "opencodeGo": return "opencode.svg"
+                case "commandCode": return "commandcode.svg"
                 case "qoder": return "qoder.svg"
                 case "qoderCn": return "qoder-cn.svg"
                 case "codingPlan": return "volcano-ark.svg"
+                case "agentPlan": return "volcano-ark.svg"
                 default: return "copilot.svg"
                 }
             }()

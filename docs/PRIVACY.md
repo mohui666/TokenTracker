@@ -1,6 +1,6 @@
 # Privacy Policy
 
-_Last updated: 2026-07-27 · Applies to the `tokentracker-cli` npm package, the macOS app, and the Windows app._
+_Last updated: 2026-09-12 · Applies to the local-only fork CLI and the macOS, Windows, and Linux apps._
 
 TokenTracker reads the local logs that AI coding tools already write to your disk, and turns them into token counts and cost estimates. It is local-first: the dashboard, the parsers and the database all run on your machine.
 
@@ -12,9 +12,9 @@ This document lists **every** network request the software can make, what each o
 
 TokenTracker's parsers extract numbers and timestamps only. TRAE Work CN is a narrow exception to the local-only source model, and it is off by default: only when you explicitly set `TOKENTRACKER_TRAE_CN_USAGE=1`, during an eligible non-background sync, when local TRAE Work CN auth exists, does TokenTracker transmit the existing sign-in authorization from the locally signed-in app to TRAE's internal API for a read-only usage request. Without that variable nothing is ever sent. It is not an unconditional or default generic network request. That authorization is never persisted or logged.
 
-**Apart from the disclosed TRAE Work CN authorization, never read or recorded anywhere:**
+**Never retained as usage data or uploaded to TokenTracker:**
 
-- **Prompts, responses, and conversation bodies**
+- **Prompts, responses, and conversation bodies** — TokenTracker may parse local tool files containing conversation records to extract usage metrics, but prompt and response texts are never persisted, collected, or transmitted
 - **File contents** from your projects
 - **Commit messages and diffs** — Git attribution runs `git log` locally, uses the subject line only to detect reverts, and keeps nothing
 - **API keys, cookies, and session tokens** belonging to your AI providers are never persisted or logged by TokenTracker
@@ -55,6 +55,7 @@ To erase everything TokenTracker knows about you, delete that directory. `tokent
 | **TRAE Work CN usage read** | TRAE's internal API | Transmits the existing sign-in authorization from the locally signed-in TRAE Work CN app to TRAE; reads usage metadata only. TokenTracker never persists or logs the auth token or prompt/response content. | Off unless you set `TOKENTRACKER_TRAE_CN_USAGE=1`; then during eligible non-background sync when local TRAE Work CN auth exists |
 | **GitHub star count** | `api.github.com` | Nothing but the request itself (public repo metadata) | On dashboard load |
 | **Update check** | `api.github.com` | Nothing but the request itself | Windows: once at launch. macOS: only when you click "Check for Updates" |
+| **Pricing data refresh** | `raw.githubusercontent.com` | Nothing but the request itself (public model pricing JSON from BerriAI/litellm) | At most once every 24 hours when the local pricing cache is missing or stale |
 
 ### 3.2 Only after you opt in or click something
 

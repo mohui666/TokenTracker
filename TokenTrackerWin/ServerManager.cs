@@ -39,15 +39,36 @@ internal sealed class ServerManager : IDisposable
 
     private Process? _serverProcess;
     private Process? _syncProcess;
+    private CancellationTokenSource? _backgroundSyncCts;
+    private bool _syncInFlight;
     private readonly object _syncLock = new();
+    private readonly SemaphoreSlim _serverGate = new(1, 1);
+    private readonly object _restartLock = new();
     private readonly JobObject _job = new();
     private CancellationTokenSource? _healthCts;
+    // Each health loop owns a generation.  A cancelled loop can still resume
+    // once after cancellation (for example when its HTTP probe completes), so
+    // it must not mutate state belonging to a newer server process.
+    private long _healthGeneration;
+    private Task? _restartTask;
+    // Shutdown is requested on the UI thread but observed by process/health
+    // callbacks and startup continuations on pool threads.  Volatile keeps the
+    // stop barrier visible before any of those threads decide to launch work.
+    private volatile bool _stopping;
     // The local server is always on 127.0.0.1, so this client must NEVER honour a system /
     // env (HTTP_PROXY) proxy: a VPN/proxy user with no loopback bypass would otherwise have
     // the health check routed through the proxy, which can't reach the local server — the
     // app then thinks startup failed even though the server is up. UseProxy=false = direct.
     private static readonly HttpClient Http =
         new(new HttpClientHandler { UseProxy = false }) { Timeout = TimeSpan.FromSeconds(3) };
+
+    // The local API owns its configured network timeouts (which may be
+    // unbounded) and its 120s sync-child timeout. Do not impose a finite
+    // native timeout that could release the single-flight slot while the
+    // server is still publishing; shutdown cancels this request and kills the
+    // server/child process instead.
+    private static readonly HttpClient LocalSyncHttp =
+        new(new HttpClientHandler { UseProxy = false }) { Timeout = Timeout.InfiniteTimeSpan };
 
     /// <summary>Raised on the thread-pool when the running state flips. UI must marshal to the UI thread.</summary>
     public event Action<ServerStatus>? StatusChanged;
@@ -58,102 +79,375 @@ internal sealed class ServerManager : IDisposable
     /// <summary>Raised on the thread-pool after a sync process exits. UI must marshal if needed.</summary>
     public event Action? SyncCompleted;
 
-    public async Task EnsureServerRunningAsync()
+    public Task EnsureServerRunningAsync() => EnsureServerRunningAsyncCore(allowRecovery: false);
+
+    private async Task EnsureServerRunningAsyncCore(bool allowRecovery)
     {
-        Log("EnsureServerRunningAsync start");
-        SetStatus(ServerStatus.Starting);
+        try
+        {
+            await _serverGate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                var currentProcess = Volatile.Read(ref _serverProcess);
+                if (_stopping
+                    || (!allowRecovery && _restartTask is { IsCompleted: false })
+                    // Process.HasExited throws after another thread disposes the
+                    // handle.  Use the guarded liveness helper instead of a
+                    // property-pattern access so a stop/restart race cannot turn
+                    // into an unobserved startup exception.
+                    || (Status == ServerStatus.Running
+                        && currentProcess is not null
+                        && IsProcessAlive(currentProcess)))
+                    return;
+
+                Log("EnsureServerRunningAsync start");
+                SetStatus(ServerStatus.Starting);
+                await StartServerOnceAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                _serverGate.Release();
+            }
+        }
+        catch (Exception ex)
+        {
+            // This method is intentionally safe to call fire-and-forget from the
+            // tray constructor and recovery loop. Convert unexpected startup errors
+            // into observable state instead of an unobserved task that can terminate
+            // the process under a strict UnobservedTaskException policy.
+            Log($"EnsureServerRunningAsync failed: {ex}");
+            if (!_stopping)
+            {
+                Fail($"Failed to start local server: {ex.Message}");
+                RequestRestart("startup exception");
+            }
+        }
+    }
+
+    private async Task StartServerOnceAsync()
+    {
+        if (_stopping) return;
 
         var runtime = FindEmbeddedServer() ?? FindDevServer() ?? FindRepoDevServer();
         if (runtime is null)
         {
             Fail("No embedded server bundle found and no Node CLI available. "
                  + "Run scripts\\bundle-node.ps1, or set TOKENTRACKER_NODE / TOKENTRACKER_ENTRY for dev.");
+            RequestRestart("runtime unavailable");
             return;
         }
-        Log($"runtime node={runtime.Value.NodePath} entry={runtime.Value.EntryPath}");
 
+        Log($"runtime node={runtime.Value.NodePath} entry={runtime.Value.EntryPath}");
+        StopServerProcessOnly();
+        // StopServer can win while runtime discovery was in progress.  Do not
+        // allocate a port or launch a child after the owner has begun closing.
+        if (_stopping) return;
         Port = PickServerPort();
         Log($"picked port {Port}");
-        LaunchServer(runtime.Value.NodePath, runtime.Value.EntryPath);
+        if (_stopping) return;
+        var expectedBaseUrl = BaseUrl;
+        var process = LaunchServer(runtime.Value.NodePath, runtime.Value.EntryPath);
 
-        if (await WaitForServerAsync(TimeSpan.FromSeconds(Constants.StartupTimeoutSeconds)))
+        // LaunchServer can race StopServer after its own initial check.  Make
+        // the caller's boundary defensive as well so a just-created child is
+        // never left behind when shutdown wins that window.
+        if (_stopping)
         {
+            CleanupLaunchedProcess(process);
+            return;
+        }
+
+        // Keep the process returned by this launch throughout startup.  A stale
+        // health response must never make a replacement process look ready.
+        if (!_stopping
+            && process is not null
+            && await WaitForServerAsync(
+                process,
+                expectedBaseUrl,
+                TimeSpan.FromSeconds(Constants.StartupTimeoutSeconds)).ConfigureAwait(false)
+            && IsCurrentServerProcess(process))
+        {
+            if (_stopping || !IsCurrentServerProcess(process)) return;
             SetStatus(ServerStatus.Running);
-            StartHealthLoop();
+            StartHealthLoop(process, expectedBaseUrl);
+
+            // The process can exit between the final probe and the status/event
+            // transition. Revalidate after starting the monitor before claiming
+            // readiness to the UI.
+            if (_stopping || IsCurrentServerProcess(process)) return;
         }
-        else
-        {
-            Fail($"Server did not respond on {BaseUrl} within {Constants.StartupTimeoutSeconds}s.");
-        }
+
+        if (_stopping) return;
+
+        // OnServerProcessExited already detached a dead process and scheduled
+        // recovery. Do not overwrite its Starting state with a misleading
+        // startup timeout (or schedule a second recovery chain).
+        if (process is not null
+            && !ReferenceEquals(Volatile.Read(ref _serverProcess), process)) return;
+
+        if (process is not null) StopServerProcessOnly();
+        Fail($"Server did not respond on {BaseUrl} within {Constants.StartupTimeoutSeconds}s.");
+        RequestRestart("startup timeout");
     }
 
     /// <summary>Run a one-shot `tracker sync` against the resolved runtime.</summary>
     public void TriggerSync()
     {
-        StartSync(auto: false);
+        StartDirectSync();
     }
 
     /// <summary>Run a quiet, non-overlapping background sync for live tray totals.</summary>
     public void TriggerBackgroundSync()
     {
-        StartSync(auto: true);
+        CancellationTokenSource cts;
+        lock (_syncLock)
+        {
+            if (_stopping || Status != ServerStatus.Running || _syncInFlight) return;
+
+            cts = new CancellationTokenSource();
+            _backgroundSyncCts = cts;
+            _syncInFlight = true;
+            RaiseSyncStarted();
+        }
+
+        // Keep the timer/UI thread free while the local API runs the sync child.
+        _ = RunBackgroundSyncAsync(cts);
     }
 
-    private bool StartSync(bool auto)
+    private bool StartDirectSync()
     {
         var runtime = FindEmbeddedServer() ?? FindDevServer() ?? FindRepoDevServer();
         if (runtime is null) return false;
 
         lock (_syncLock)
         {
-            if (_syncProcess is { HasExited: false }) return false;
+            // A process callback disposes the handle as soon as it exits.  Reading
+            // HasExited through a property pattern can therefore throw in this
+            // critical section and leave a stale sync slot behind.  Treat a
+            // disposed/exited instance as idle and clear it before starting the
+            // replacement.
+            if (_stopping || _backgroundSyncCts is not null) return false;
+            if (_syncProcess is { } existing)
+            {
+                if (IsProcessAlive(existing)) return false;
+                _syncProcess = null;
+                _syncInFlight = false;
+                try { existing.Dispose(); } catch { }
+            }
+            if (_syncInFlight) return false;
 
-            var args = auto
-                ? new[] { "sync", "--auto", "--background" }
-                : new[] { "sync" };
+            var args = new[] { "sync" };
             var proc = StartTrackerProcess(
-                runtime.Value.NodePath, runtime.Value.EntryPath, auto, args);
+                runtime.Value.NodePath, runtime.Value.EntryPath,
+                false, args);
             if (proc is null) return false;
 
+            _syncInFlight = true;
             _syncProcess = proc;
-            proc.EnableRaisingEvents = true;
-            proc.Exited += (_, _) =>
+            // Attach the handler before enabling events.  A short-lived sync can
+            // exit between Process.Start and EnableRaisingEvents; subscribing
+            // afterwards loses the only cleanup notification and blocks every
+            // later refresh behind a permanently "running" process.
+            proc.Exited += (_, _) => OnSyncProcessExited(proc);
+            try
             {
-                try { Log($"sync process exited code={proc.ExitCode}"); }
-                catch { /* process may already be disposed */ }
-                lock (_syncLock)
+                proc.EnableRaisingEvents = true;
+            }
+            catch
+            {
+                // If event registration itself fails, do not leave the process
+                // occupying the single-flight slot or leak the child.
+                if (ReferenceEquals(_syncProcess, proc))
                 {
-                    if (ReferenceEquals(_syncProcess, proc)) _syncProcess = null;
+                    _syncProcess = null;
+                    _syncInFlight = false;
                 }
+                try { proc.Kill(entireProcessTree: true); } catch { }
                 try { proc.Dispose(); } catch { }
-                SyncCompleted?.Invoke();
-            };
-            SyncStarted?.Invoke();
+                return false;
+            }
+            RaiseSyncStarted();
             return true;
+        }
+    }
+
+    private void OnSyncProcessExited(Process process)
+    {
+        try { Log($"sync process exited code={process.ExitCode}"); }
+        catch { /* process may already be disposed */ }
+
+        bool wasCurrent;
+        lock (_syncLock)
+        {
+            wasCurrent = ReferenceEquals(_syncProcess, process);
+            if (wasCurrent)
+            {
+                _syncProcess = null;
+                _syncInFlight = false;
+            }
+        }
+        try { process.Dispose(); } catch { }
+        // EnableRaisingEvents may report an already-exited process immediately,
+        // and a defensive manual cleanup can race that callback.  Only the
+        // callback that owns the slot emits one completion notification.
+        if (wasCurrent) RaiseSyncCompleted();
+    }
+
+    private async Task RunBackgroundSyncAsync(CancellationTokenSource cts)
+    {
+        try
+        {
+            await new LocalSyncPublisher(LocalSyncHttp, BaseUrl).PublishAsync(cts.Token);
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested)
+        {
+            Log("background sync cancelled");
+        }
+        catch (Exception ex)
+        {
+            // Never include the local-auth response/header in diagnostics.
+            Log($"background sync failed ({ex.GetType().Name})");
+        }
+        finally
+        {
+            lock (_syncLock)
+            {
+                if (ReferenceEquals(_backgroundSyncCts, cts))
+                {
+                    _backgroundSyncCts = null;
+                    _syncInFlight = false;
+                }
+            }
+            cts.Dispose();
+            RaiseSyncCompleted();
         }
     }
 
     public void StopServer()
     {
-        _healthCts?.Cancel();
-        _healthCts = null;
+        _stopping = true;
+        StopServerProcessOnly();
 
         lock (_syncLock)
         {
-            if (_syncProcess is { HasExited: false } sync)
+            if (_syncProcess is { } sync)
             {
-                try { sync.Kill(entireProcessTree: true); }
+                _syncProcess = null;
+                _syncInFlight = false;
+                try
+                {
+                    if (IsProcessAlive(sync)) sync.Kill(entireProcessTree: true);
+                }
                 catch { /* already gone */ }
+                try { sync.Dispose(); } catch { }
             }
-            _syncProcess = null;
+        }
+    }
+
+    private void StopServerProcessOnly()
+    {
+        // Invalidate the monitor before detaching the process.  A probe that is
+        // already awaiting HTTP can resume after cancellation, so generation +
+        // identity checks in the loop must fail before it can touch status.
+        Interlocked.Increment(ref _healthGeneration);
+        var healthCts = Interlocked.Exchange(ref _healthCts, null);
+        try { healthCts?.Cancel(); } catch { }
+
+        // Cancel publication when its owning server is stopped or replaced.
+        lock (_syncLock)
+        {
+            _backgroundSyncCts?.Cancel();
         }
 
-        if (_serverProcess is { HasExited: false } p)
+        var process = Interlocked.Exchange(ref _serverProcess, null);
+        if (process is null) return;
+
+        try { process.EnableRaisingEvents = false; } catch { }
+        try
         {
-            try { p.Kill(entireProcessTree: true); }
-            catch { /* already gone */ }
+            if (!process.HasExited) process.Kill(entireProcessTree: true);
         }
-        _serverProcess = null;
+        catch { /* already gone */ }
+        try { process.Dispose(); } catch { }
+    }
+
+    private static bool IsProcessAlive(Process process)
+    {
+        try { return !process.HasExited; }
+        catch { return false; }
+    }
+
+    /// <summary>
+    /// Check both object identity and liveness.  The port is reused during
+    /// recovery, therefore a successful probe alone cannot identify which server
+    /// generation answered it.
+    /// </summary>
+    private bool IsCurrentServerProcess(Process process)
+        => ReferenceEquals(Volatile.Read(ref _serverProcess), process)
+           && IsProcessAlive(process);
+
+    private bool IsCurrentHealthLoop(
+        Process process,
+        string expectedBaseUrl,
+        long generation,
+        CancellationTokenSource cts)
+        => !_stopping
+           && !cts.IsCancellationRequested
+           && Volatile.Read(ref _healthGeneration) == generation
+           && ReferenceEquals(Volatile.Read(ref _healthCts), cts)
+           && IsCurrentServerProcess(process)
+           && !string.IsNullOrEmpty(expectedBaseUrl);
+
+    /// <summary>
+    /// Atomically retire one monitor.  This prevents an old loop from cancelling
+    /// a replacement loop that started while the old HTTP probe was unwinding.
+    /// </summary>
+    private bool RetireHealthLoop(CancellationTokenSource cts, long generation)
+    {
+        if (Volatile.Read(ref _healthGeneration) != generation
+            || !ReferenceEquals(Volatile.Read(ref _healthCts), cts))
+            return false;
+        if (!ReferenceEquals(Interlocked.CompareExchange(ref _healthCts, null, cts), cts))
+            return false;
+        Interlocked.Increment(ref _healthGeneration);
+        try { cts.Cancel(); } catch { }
+        return true;
+    }
+
+    private void RequestRestart(string reason)
+    {
+        if (_stopping) return;
+        lock (_restartLock)
+        {
+            if (_restartTask is { IsCompleted: false }) return;
+            _restartTask = RestartServerAsync(reason);
+        }
+    }
+
+    private async Task RestartServerAsync(string reason)
+    {
+        Log($"automatic server recovery scheduled reason={reason}");
+        try
+        {
+            for (var attempt = 1; attempt <= ServerRecoveryPolicy.MaxAttempts; attempt++)
+            {
+                if (_stopping) return;
+                await Task.Delay(ServerRecoveryPolicy.DelayForAttempt(attempt)).ConfigureAwait(false);
+                if (_stopping) return;
+
+                Log($"automatic server recovery attempt={attempt}/{ServerRecoveryPolicy.MaxAttempts}");
+                await EnsureServerRunningAsyncCore(allowRecovery: true).ConfigureAwait(false);
+                if (Status == ServerStatus.Running) return;
+            }
+
+            if (!_stopping)
+                Fail($"Local server recovery failed after {ServerRecoveryPolicy.MaxAttempts} attempts.");
+        }
+        catch (Exception ex)
+        {
+            Log($"automatic server recovery failed: {ex}");
+            if (!_stopping) Fail($"Local server recovery failed: {ex.Message}");
+        }
     }
 
     // ── Port selection ─────────────────────────────────────────────────
@@ -263,33 +557,102 @@ internal sealed class ServerManager : IDisposable
 
     // ── Process launch ─────────────────────────────────────────────────
 
-    private void LaunchServer(string nodePath, string entryPath)
+    private Process? LaunchServer(string nodePath, string entryPath)
     {
+        Process? process = null;
         try
         {
+            if (_stopping) return null;
             Log("LaunchServer start");
-            _serverProcess = StartTrackerProcess(
+            process = StartTrackerProcess(
                 nodePath, entryPath, false,
                 "serve", "--port", Port.ToString(), "--no-sync", "--no-open");
 
-            if (_serverProcess is not null)
+            if (process is null || _stopping)
             {
-                Log($"server process pid={_serverProcess.Id}");
-                // Backstop: if the tray app dies abnormally, the job kills the server too.
-                _job.Assign(_serverProcess.Handle);
-                _serverProcess.EnableRaisingEvents = true;
-                _serverProcess.Exited += (_, _) =>
-                {
-                    if (Status == ServerStatus.Running)
-                        Fail("Server process exited unexpectedly.");
-                };
+                CleanupLaunchedProcess(process);
+                return null;
             }
+
+            // Publish the process before enabling Exited.  If node terminates
+            // during setup, enabling events after the handler is attached will
+            // deliver the callback for this exact process.
+            Volatile.Write(ref _serverProcess, process);
+            if (_stopping)
+            {
+                CleanupLaunchedProcess(process);
+                return null;
+            }
+            Log($"server process pid={process.Id}");
+            process.Exited += (_, _) => OnServerProcessExited(process);
+
+            // Backstop: if the tray app dies abnormally, the job kills the server too.
+            // Any failure after Process.Start must tear down the child; otherwise a
+            // half-initialized node remains orphaned and the next recovery races it.
+            _job.Assign(process.Handle);
+            process.EnableRaisingEvents = true;
+            if (_stopping)
+            {
+                CleanupLaunchedProcess(process);
+                return null;
+            }
+            return process;
         }
         catch (Exception ex)
         {
             Log($"LaunchServer failed: {ex}");
-            Fail($"Failed to launch server: {ex.Message}");
+            CleanupLaunchedProcess(process);
+            if (!_stopping)
+                Fail($"Failed to launch server: {ex.Message}");
+            return null;
         }
+    }
+
+    private void CleanupLaunchedProcess(Process? process)
+    {
+        if (process is null) return;
+        if (ReferenceEquals(Volatile.Read(ref _serverProcess), process))
+            Interlocked.CompareExchange(ref _serverProcess, null, process);
+        try { process.EnableRaisingEvents = false; } catch { }
+        try
+        {
+            if (IsProcessAlive(process)) process.Kill(entireProcessTree: true);
+        }
+        catch { /* process may have exited already */ }
+        try { process.Dispose(); } catch { }
+    }
+
+    private void OnServerProcessExited(Process process)
+    {
+        try { Log($"server process exited code={process.ExitCode}"); }
+        catch { /* process may already be disposed */ }
+
+        // A deliberate kill clears the field and disables events before terminating
+        // the process, so only the still-current process can trigger recovery.
+        if (_stopping
+            || !ReferenceEquals(Volatile.Read(ref _serverProcess), process)
+            || !ReferenceEquals(Interlocked.CompareExchange(ref _serverProcess, null, process), process))
+        {
+            try { process.Dispose(); } catch { }
+            return;
+        }
+
+        CancelHealthLoop();
+        if (_stopping)
+        {
+            try { process.Dispose(); } catch { }
+            return;
+        }
+        SetStatus(ServerStatus.Starting);
+        RequestRestart("server process exited unexpectedly");
+        try { process.Dispose(); } catch { }
+    }
+
+    private void CancelHealthLoop()
+    {
+        Interlocked.Increment(ref _healthGeneration);
+        var cts = Interlocked.Exchange(ref _healthCts, null);
+        try { cts?.Cancel(); } catch { }
     }
 
     private static Process? StartTrackerProcess(
@@ -311,6 +674,12 @@ internal sealed class ServerManager : IDisposable
         foreach (var a in args) psi.ArgumentList.Add(a);
         psi.Environment["NODE_ENV"] = "production";
         psi.Environment["TOKENTRACKER_APP_SHELL"] = "windows";
+        // The tray host owns the five-minute background sync timer and receives
+        // completion events for the UI. Disable the embedded server's own
+        // one-minute fallback to avoid sync.lock contention and stale totals.
+        if (!forceNativeOnlyWslMode && args.Length > 0 &&
+            string.Equals(args[0], "serve", StringComparison.OrdinalIgnoreCase))
+            psi.Environment["TOKENTRACKER_NATIVE_SYNC_OWNER"] = "windows-host";
         if (forceNativeOnlyWslMode)
             psi.Environment["TOKENTRACKER_WSL_MODE"] = "native-only";
 
@@ -319,39 +688,64 @@ internal sealed class ServerManager : IDisposable
             Log($"node child proxy source={proxySource}");
 
         Log($"StartTrackerProcess file={nodePath} entry={entryPath} args={string.Join(" ", args)}");
-        var proc = Process.Start(psi);
-        // Drain pipes so the child never blocks on a full stdout/stderr buffer.
-        if (proc is not null)
+        Process? proc = null;
+        try
         {
+            proc = Process.Start(psi);
+            if (proc is null) return null;
+
+            // Drain pipes so the child never blocks on a full stdout/stderr buffer.
             proc.OutputDataReceived += (_, e) => { if (e.Data is not null) Log($"node stdout: {e.Data}"); };
             proc.ErrorDataReceived += (_, e) => { if (e.Data is not null) Log($"node stderr: {e.Data}"); };
             proc.BeginOutputReadLine();
             proc.BeginErrorReadLine();
+            return proc;
         }
-        return proc;
+        catch
+        {
+            // Process.Start succeeded but pipe setup failed (for example, a child
+            // exited between Start and Begin*ReadLine). Do not leak that child.
+            if (proc is not null)
+            {
+                try { proc.EnableRaisingEvents = false; } catch { }
+                try { if (IsProcessAlive(proc)) proc.Kill(entireProcessTree: true); } catch { }
+                try { proc.Dispose(); } catch { }
+            }
+            throw;
+        }
     }
 
     // ── Health checks ──────────────────────────────────────────────────
 
-    private async Task<bool> WaitForServerAsync(TimeSpan timeout)
+    private async Task<bool> WaitForServerAsync(
+        Process expectedProcess,
+        string expectedBaseUrl,
+        TimeSpan timeout)
     {
         var deadline = DateTime.UtcNow + timeout;
         var delayMs = 200;
         while (DateTime.UtcNow < deadline)
         {
-            if (await CheckHealthAsync()) return true;
+            if (_stopping || !IsCurrentServerProcess(expectedProcess)) return false;
+            // Probe the URL captured for this launch.  Port is mutable during
+            // recovery; using BaseUrl here could let a response from a newer
+            // process satisfy an older startup wait.
+            if (await CheckHealthAsync(expectedBaseUrl).ConfigureAwait(false)
+                && IsCurrentServerProcess(expectedProcess))
+                return true;
+            if (_stopping || !IsCurrentServerProcess(expectedProcess)) return false;
             await Task.Delay(delayMs);
             delayMs = Math.Min(delayMs * 2, 2000);
         }
         return false;
     }
 
-    private async Task<bool> CheckHealthAsync()
+    private static async Task<bool> CheckHealthAsync(string baseUrl)
     {
         try
         {
             using var resp = await Http.GetAsync(
-                BaseUrl + "/", HttpCompletionOption.ResponseHeadersRead);
+                baseUrl + "/", HttpCompletionOption.ResponseHeadersRead);
             return resp.IsSuccessStatusCode;
         }
         catch
@@ -360,11 +754,20 @@ internal sealed class ServerManager : IDisposable
         }
     }
 
-    private void StartHealthLoop()
+    private void StartHealthLoop(Process process, string expectedBaseUrl)
     {
-        _healthCts?.Cancel();
-        _healthCts = new CancellationTokenSource();
-        var token = _healthCts.Token;
+        // StopServer/OnServerProcessExited can win the race after the startup
+        // probe but before this monitor is installed. Do not publish a new CTS
+        // for a process that is no longer current.
+        if (_stopping || !IsCurrentServerProcess(process)) return;
+        var cts = new CancellationTokenSource();
+        var generation = Interlocked.Increment(ref _healthGeneration);
+        var previous = Interlocked.Exchange(ref _healthCts, cts);
+        try { previous?.Cancel(); } catch { }
+
+        // Do not pass cts.Token to Task.Run itself: cancellation between the
+        // exchange above and scheduling would otherwise skip the delegate and
+        // leak this CTS without running its finally block.
         _ = Task.Run(async () =>
         {
             // Debounce: a single transient probe failure (GC pause, brief load) should not
@@ -372,22 +775,57 @@ internal sealed class ServerManager : IDisposable
             // balloon. Only declare failure after several consecutive misses.
             const int failureThreshold = 3;
             var consecutiveFailures = 0;
-            while (!token.IsCancellationRequested)
+            try
             {
-                try { await Task.Delay(TimeSpan.FromSeconds(Constants.HealthCheckIntervalSeconds), token); }
-                catch (TaskCanceledException) { break; }
-                if (token.IsCancellationRequested) break;
-                if (await CheckHealthAsync())
+                while (IsCurrentHealthLoop(process, expectedBaseUrl, generation, cts))
                 {
-                    consecutiveFailures = 0;
-                    SetStatus(ServerStatus.Running);
-                }
-                else if (++consecutiveFailures >= failureThreshold)
-                {
-                    SetStatus(ServerStatus.Failed);
+                    try
+                    {
+                        await Task.Delay(
+                            TimeSpan.FromSeconds(Constants.HealthCheckIntervalSeconds),
+                            cts.Token);
+                    }
+                    catch (TaskCanceledException) { break; }
+                    if (!IsCurrentHealthLoop(process, expectedBaseUrl, generation, cts)) break;
+                    if (await CheckHealthAsync(expectedBaseUrl).ConfigureAwait(false)
+                        && IsCurrentHealthLoop(process, expectedBaseUrl, generation, cts))
+                    {
+                        consecutiveFailures = 0;
+                        SetStatus(ServerStatus.Running);
+                    }
+                    else if (!IsCurrentHealthLoop(process, expectedBaseUrl, generation, cts))
+                    {
+                        break;
+                    }
+                    else if (++consecutiveFailures >= failureThreshold)
+                    {
+                        Log($"health check failed {failureThreshold} consecutive times");
+                        if (!RetireHealthLoop(cts, generation)) break;
+                        SetStatus(ServerStatus.Starting);
+                        RequestRestart("health checks failed");
+                        break;
+                    }
                 }
             }
-        }, token);
+            catch (Exception ex)
+            {
+                // A stale loop is expected to observe cancellation/teardown
+                // races. Only the current generation may publish a restart.
+                if (IsCurrentHealthLoop(process, expectedBaseUrl, generation, cts))
+                {
+                    Log($"health loop failed: {ex}");
+                    if (RetireHealthLoop(cts, generation) && !_stopping)
+                    {
+                        SetStatus(ServerStatus.Starting);
+                        RequestRestart("health loop exception");
+                    }
+                }
+            }
+            finally
+            {
+                try { cts.Dispose(); } catch { }
+            }
+        });
     }
 
     // ── State ──────────────────────────────────────────────────────────
@@ -397,7 +835,7 @@ internal sealed class ServerManager : IDisposable
         if (Status == status) return;
         Status = status;
         if (status != ServerStatus.Failed) LastError = null;
-        StatusChanged?.Invoke(status);
+        RaiseStatusChanged(status);
     }
 
     private void Fail(string message)
@@ -405,7 +843,30 @@ internal sealed class ServerManager : IDisposable
         Log($"Fail: {message}");
         LastError = message;
         Status = ServerStatus.Failed;
-        StatusChanged?.Invoke(ServerStatus.Failed);
+        RaiseStatusChanged(ServerStatus.Failed);
+    }
+
+    // These notifications can originate from Process.Exited and health-loop
+    // thread-pool callbacks.  A UI subscriber may be racing dispatcher/window
+    // teardown; never let its exception escape onto the callback thread and
+    // terminate the tray process.  The failure is still captured in the shared
+    // diagnostic log for troubleshooting.
+    private void RaiseStatusChanged(ServerStatus status)
+    {
+        try { StatusChanged?.Invoke(status); }
+        catch (Exception ex) { Log($"StatusChanged handler failed: {ex}"); }
+    }
+
+    private void RaiseSyncStarted()
+    {
+        try { SyncStarted?.Invoke(); }
+        catch (Exception ex) { Log($"SyncStarted handler failed: {ex}"); }
+    }
+
+    private void RaiseSyncCompleted()
+    {
+        try { SyncCompleted?.Invoke(); }
+        catch (Exception ex) { Log($"SyncCompleted handler failed: {ex}"); }
     }
 
     private static void Log(string message) => Diag.Log("server", message);

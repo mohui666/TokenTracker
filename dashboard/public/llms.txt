@@ -1,7 +1,7 @@
 # Token Tracker LLMs Index
 
 Token Tracker is a free, open-source, local-first AI coding usage and cost
-tracker for 34 tools. Its distinctive desktop experience includes a pixel pet
+tracker for 37 tools. Its distinctive desktop experience includes a pixel pet
 powered by real token activity, four desktop widgets, and achievements. The
 same data powers a cross-platform CLI, a native macOS menu bar app, a native
 Windows system tray app, and a dashboard. It records token counts and
@@ -17,9 +17,10 @@ timestamps, never prompts, responses, or source code.
 - macOS app: `TokenTrackerBar.dmg` from the latest GitHub Release
 - Windows app: `TokenTracker-Setup.exe` from the latest GitHub Release
 
-## Supported AI coding tools (34)
+## Supported AI coding tools (37)
 - Claude Code
 - Codex CLI
+- AStudio
 - Cursor
 - Gemini CLI
 - Antigravity
@@ -52,6 +53,8 @@ timestamps, never prompts, responses, or source code.
 - Claude Science
 - DeepSeek Harness
 - TRAE Work CN
+- LM Studio
+- Unsloth Studio
 
 ## Capabilities
 - Desktop pet that reacts to real token burn, streaks, and rest

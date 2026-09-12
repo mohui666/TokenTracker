@@ -1,4 +1,5 @@
-import React, { useLayoutEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Clock as ClockIcon, Infinity as InfinityIcon } from "lucide-react";
 import { Card } from "../../components";
 import { FadeIn } from "../../foundation/FadeIn.jsx";
 import { copy, getCopyLocale } from "../../../lib/copy";
@@ -13,8 +14,20 @@ import { ProviderIcon } from "./ProviderIcon.jsx";
 import { buildResetBankRows } from "./usage-limits-reset-bank.js";
 import { PROVIDER_LIMIT_SPECS } from "./usage-limits-provider-specs.js";
 import { HoverTooltip } from "../../components/HoverTooltip.jsx";
+import { cycleView, countdownText, remainingLabel } from "../../../lib/subscription-display.js";
 
 const LIMITS_PROVIDER_ICON_CLASS = "shrink-0 text-oai-black dark:text-oai-white";
+
+function commandCodeSetupPlatform() {
+  const ua = typeof navigator === "undefined" ? "" : navigator.userAgent || "";
+  return /Windows/i.test(ua) ? "windows" : /Linux/i.test(ua) ? "linux" : "macos";
+}
+
+function commandCodeLoginSnippet() {
+  return commandCodeSetupPlatform() === "windows"
+    ? copy("limits.commandCode.setupHint.snippet_login_windows")
+    : copy("limits.commandCode.setupHint.snippet_login");
+}
 
 function formatReset(isoOrUnix) {
   const ts = resetToMs(isoOrUnix);
@@ -211,7 +224,7 @@ function rowHasPaceMarker({ pace }) {
   return pace.pacePercent != null;
 }
 
-function LimitDetail({ rows, mode }) {
+function LimitDetail({ rows, mode, now = Date.now() }) {
   if (rows.length === 0) return null;
   const remaining = mode === LIMIT_DISPLAY_MODES.REMAINING;
   const hasPaceMarker = rows.some(rowHasPaceMarker);
@@ -274,10 +287,14 @@ const STATUS_BADGE_TONES = {
 };
 
 // CLI to run when a provider's stored OAuth token has expired
-// (`auth_action_required: "reauth"` on the provider payload).
+// (`auth_action_required: "reauth"` on the provider payload). Claude and Codex
+// reauth with the bare binary; Command Code reauths with `cmd login`, which is
+// registry-owned (limits.commandCode.setupHint.snippet_login) so the tooltip
+// and the setup guide stay in sync.
 const REAUTH_CLI_COMMANDS = {
   claude: "claude",
   codex: "codex",
+  antigravity: "agy",
 };
 
 function StatusBadge({ label, age = null, tone = "live", tooltip = null }) {
@@ -306,7 +323,7 @@ function StatusBadge({ label, age = null, tone = "live", tooltip = null }) {
   );
 }
 
-function ToolGroup({ name, providerId, children, expandable = false, expanded = false, onToggle, badge = null }) {
+function ToolGroup({ name, providerId, children, expandable = false, expanded = false, onToggle, badge = null, rightAdornment = null }) {
   const providerKey = limitProviderIconKey(providerId);
   const header = (
     <div className="flex items-center gap-1.5">
@@ -314,6 +331,7 @@ function ToolGroup({ name, providerId, children, expandable = false, expanded = 
         <ProviderIcon provider={providerKey} size={14} className={LIMITS_PROVIDER_ICON_CLASS} />
       ) : null}
       <span className="text-sm font-medium text-oai-black dark:text-oai-white">{name}</span>
+      {rightAdornment ? <span className="shrink-0">{rightAdornment}</span> : null}
       {badge}
     </div>
   );
@@ -343,6 +361,118 @@ function ToolGroup({ name, providerId, children, expandable = false, expanded = 
     >
       {header}
       {children}
+    </div>
+  );
+}
+
+// Top-right auto-renew / stops-at-expiry badge. Distinct from the left-aligned
+// data-status badge so antigravity/qoder cache state and subscription state can
+// both show on the same row.
+// Icon-only state badge: shape and color carry the state (infinity = keeps
+// renewing, clock = ends at expiry), so the pill's text is no longer needed.
+// The original wording stays available through the hover tooltip and
+// aria-label, and the two shapes remain distinguishable without color.
+function SubscriptionRightBadge({ subscription }) {
+  const label = subscription.autoRenew
+    ? copy("subscriptions.badge.auto_renew")
+    : copy("subscriptions.badge.stops");
+  const Icon = subscription.autoRenew ? InfinityIcon : ClockIcon;
+  return (
+    <span
+      role="img"
+      aria-label={label}
+      title={label}
+      className={`inline-flex translate-y-px ${
+        subscription.autoRenew
+          ? "text-oai-brand-600 dark:text-oai-brand-400"
+          : "text-blue-600 dark:text-blue-400"
+      }`}
+    >
+      <Icon size={14} strokeWidth={2} aria-hidden />
+    </span>
+  );
+}
+
+// Inline subscription progress bar, rendered under the limit bars of a linked
+// provider. Reuses the same label column width as the limit bars so their
+// tracks line up, and mirrors the limit bar's pct + reset columns on the right.
+// When displayMode is "remaining", the bar flips to show remaining cycle time
+// (100 - elapsed), matching the limits panel's remaining mode.
+function SubscriptionBar({ subscription, now, mode = LIMIT_DISPLAY_MODES.USED }) {
+  const view = cycleView(subscription, now);
+  if (!view) return null;
+  const { endMs, expired } = view;
+  const nearExpiry = !expired && endMs - now <= 3 * 86400000;
+  const rawPct = expired ? 100 : view.progress * 100;
+  const displayPct = mode === LIMIT_DISPLAY_MODES.REMAINING ? 100 - rawPct : rawPct;
+  // Clamp and keep the bar visible for <1% remaining/used
+  const renderWidth = expired ? 100 : Math.max(0, Math.min(100, displayPct));
+  const rounded = Math.round(renderWidth);
+  const labelPct =
+    renderWidth > 0 && rounded === 0 ? copy("limits.bar.sub_one_percent") : `${rounded}%`;
+  return (
+    <div className="flex items-center gap-2">
+      <span
+        className="text-[11px] text-oai-gray-500 dark:text-oai-gray-400 shrink-0 whitespace-nowrap"
+        style={{ width: "var(--tt-limits-label-w)" }}
+      >
+        {copy("subscriptions.inline.label")}
+      </span>
+      <div className="relative flex-1 bg-oai-gray-100 dark:bg-oai-gray-700/50 rounded-full h-1.5 overflow-hidden">
+        <div
+          className={`${
+            expired ? "bg-red-500" : nearExpiry ? "bg-amber-500" : "bg-blue-500"
+          } rounded-full h-full block motion-safe:transition-[width] motion-safe:duration-500 ease-out motion-reduce:transition-none`}
+          style={{ width: `${renderWidth}%`, minWidth: renderWidth > 0 ? "3px" : 0 }}
+        />
+      </div>
+      <span className="text-[11px] tabular-nums text-oai-gray-500 dark:text-oai-gray-400 w-9 text-right shrink-0 whitespace-nowrap">
+        {labelPct}
+      </span>
+      <span
+        className={`text-[10px] tabular-nums shrink-0 whitespace-nowrap w-6 text-right ${
+          expired ? "text-oai-error" : "text-oai-gray-400 dark:text-oai-gray-500"
+        }`}
+      >
+        {remainingLabel(endMs, now)}
+      </span>
+    </div>
+  );
+}
+
+function SubscriptionDetail({ subscription, now }) {
+  const view = cycleView(subscription, now);
+  if (!view) return null;
+  const dateFormat = new Intl.DateTimeFormat(getCopyLocale(), {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+  return (
+    <div className="text-[11px] leading-snug text-oai-gray-500 dark:text-oai-gray-400">
+      <span>{copy("subscriptions.inline.label")}</span>
+      <span className="text-oai-gray-300 dark:text-oai-gray-600">：</span>
+      <span>
+        {subscription.autoRenew
+          ? copy("subscriptions.label.renews_at")
+          : copy("subscriptions.label.expires_at")}
+      </span>
+      <span> </span>
+      <span className="font-mono tabular-nums">
+        {dateFormat.format(new Date(view.endMs))}
+      </span>
+      <span className="text-oai-gray-300 dark:text-oai-gray-600"> · </span>
+      <span className={view.expired ? "text-oai-error" : undefined}>
+        {countdownText(view.endMs, now)}
+      </span>
+      <span className="text-oai-gray-300 dark:text-oai-gray-600"> · </span>
+      <span>
+        {subscription.autoRenew
+          ? copy("subscriptions.status.auto_renew")
+          : copy("subscriptions.status.manual")}
+      </span>
     </div>
   );
 }
@@ -464,7 +594,7 @@ function renderProviderExtra(kind, data) {
   return null;
 }
 
-function renderConfiguredProvider(id, data, title, mode, expanded, onToggle, badge = null) {
+function renderConfiguredProvider(id, data, title, mode, expanded, onToggle, badge = null, subscription = null, now = Date.now()) {
   const spec = PROVIDER_LIMIT_SPECS[id];
   if (!spec) return null;
   // Pace is computed once per window here and shared by the bar + the detail.
@@ -474,48 +604,125 @@ function renderConfiguredProvider(id, data, title, mode, expanded, onToggle, bad
     .map((s) => ({ spec: s, pace: paceForSpec(s, mode) }));
   const extra = renderProviderExtra(spec.extra, data);
   return (
-    <ToolGroup key={id} name={title} providerId={id} expandable={rows.length > 0} expanded={expanded} onToggle={onToggle} badge={badge}>
+    <ToolGroup
+      key={id}
+      name={title}
+      providerId={id}
+      expandable={rows.length > 0 || Boolean(subscription)}
+      expanded={expanded}
+      onToggle={onToggle}
+      badge={badge}
+      rightAdornment={subscription ? <SubscriptionRightBadge subscription={subscription} /> : null}
+    >
       <LimitWindowSection mode={mode} rows={rows} extra={extra} />
-      {expanded ? <LimitDetail rows={rows} mode={mode} /> : null}
+      {subscription ? <SubscriptionBar subscription={subscription} now={now} mode={mode} /> : null}
+      {expanded ? <LimitDetail rows={rows} mode={mode} now={now} /> : null}
+      {expanded && subscription ? (
+        <SubscriptionDetail subscription={subscription} now={now} />
+      ) : null}
     </ToolGroup>
   );
 }
 
-function renderProviderGroup(id, data, mode, expanded, onToggle) {
+// Provider row for states without usable limit data (not connected, inactive,
+// fetch error). A linked subscription still belongs to this row: it is
+// user-entered data, so its badge/progress stay visible regardless of the
+// tool's own configuration state.
+function renderUnlinkedProvider(id, statusNodes, expanded, onToggle, subscription = null, now = Date.now(), mode = LIMIT_DISPLAY_MODES.USED) {
+  const hasSubscription = Boolean(subscription);
+  return (
+    <ToolGroup
+      key={id}
+      name={limitProviderName(id)}
+      providerId={id}
+      expandable={hasSubscription}
+      expanded={expanded}
+      onToggle={onToggle}
+      rightAdornment={hasSubscription ? <SubscriptionRightBadge subscription={subscription} /> : null}
+    >
+      {statusNodes}
+      {hasSubscription ? <SubscriptionBar subscription={subscription} now={now} mode={mode} /> : null}
+      {hasSubscription && expanded ? (
+        <div className="mt-1">
+          <SubscriptionDetail subscription={subscription} now={now} />
+        </div>
+      ) : null}
+    </ToolGroup>
+  );
+}
+
+function renderProviderGroup(id, data, mode, expanded, onToggle, subscription = null, now = Date.now()) {
   if (!PROVIDER_LIMIT_SPECS[id]) return null;
   if (!data?.configured) {
-    return (
-      <ToolGroup key={id} name={limitProviderName(id)} providerId={id}>
+    return renderUnlinkedProvider(
+      id,
+      <>
         <StatusLine>{copy("limits.status.not_connected")}</StatusLine>
         {id === "opencodeGo" ? <OpenCodeGoSetupHint /> : null}
+        {id === "commandCode" ? <CommandCodeSetupHint /> : null}
         {id === "codingPlan" ? <ArkCodingPlanSetupHint /> : null}
-      </ToolGroup>
+        {id === "agentPlan" ? <ArkAgentPlanSetupHint /> : null}
+      </>,
+      expanded,
+      onToggle,
+      subscription,
+      now,
+      mode,
     );
   }
   if (id === "opencodeGo" && data.subscription_status === "inactive") {
-    return (
-      <ToolGroup key={id} name={limitProviderName(id)} providerId={id}>
-        <StatusLine>{copy("limits.opencodeGo.status.inactive")}</StatusLine>
-      </ToolGroup>
+    return renderUnlinkedProvider(
+      id,
+      <StatusLine>{copy("limits.opencodeGo.status.inactive")}</StatusLine>,
+      expanded,
+      onToggle,
+      subscription,
+      now,
+      mode,
     );
   }
   if (data.error) {
-    return (
-      <ToolGroup key={id} name={limitProviderName(id)} providerId={id}>
+    return renderUnlinkedProvider(
+      id,
+      <>
         <StatusLine tone="error">{copy("shared.error.prefix", { error: data.error })}</StatusLine>
         {id === "kiro"
           ? renderProviderExtra(PROVIDER_LIMIT_SPECS.kiro.extra, data)
           : null}
         {id === "opencodeGo" ? <OpenCodeGoSetupHint /> : null}
+        {id === "commandCode" ? <CommandCodeSetupHint /> : null}
         {id === "codingPlan" ? <ArkCodingPlanSetupHint /> : null}
-      </ToolGroup>
+        {id === "agentPlan" ? <ArkAgentPlanSetupHint /> : null}
+      </>,
+      expanded,
+      onToggle,
+      subscription,
+      now,
+      mode,
     );
   }
 
   const baseName = limitProviderName(id);
   const title = data.plan_label ? `${baseName} ${data.plan_label}` : baseName;
   let badge = null;
-  if (id === "antigravity") {
+  // Reauth is more actionable than a cached/live freshness badge: the bars
+  // will not move again until the user signs in, even if a disk snapshot
+  // is still visible.
+  if (data.auth_action_required === "reauth") {
+    const command =
+      id === "commandCode"
+        ? commandCodeLoginSnippet()
+        : REAUTH_CLI_COMMANDS[id];
+    badge = (
+      <StatusBadge
+        label={copy("limits.reauth.badge")}
+        age={ago(data.cached_at)}
+        tone="stale"
+        tooltip={command ? copy("limits.reauth.tooltip", { command }) : null}
+      />
+    );
+  }
+  if (!badge && id === "antigravity") {
     if (data.cached) {
       const suffix = ago(data.cached_at);
       badge = <StatusBadge label={copy("limits.label.antigravity_cached")} age={suffix} tone="cached" tooltip={copy("limits.tooltip.antigravity_cached")} />;
@@ -523,7 +730,7 @@ function renderProviderGroup(id, data, mode, expanded, onToggle) {
       badge = <StatusBadge label={copy("limits.label.antigravity_live")} tone="live" tooltip={copy("limits.tooltip.antigravity_live")} />;
     }
   }
-  if ((id === "qoder" || id === "qoderCn" || id === "codingPlan") && data.cached) {
+  if (!badge && (id === "qoder" || id === "qoderCn") && data.cached) {
     badge = (
       <StatusBadge
         label={copy("limits.label.antigravity_cached")}
@@ -533,17 +740,15 @@ function renderProviderGroup(id, data, mode, expanded, onToggle) {
       />
     );
   }
-  // An expired sign-in means every live fetch fails the same way and the bars
-  // silently freeze on the cached snapshot (issue 330) — more actionable than
-  // the generic stale badge below, so it takes precedence.
-  if (!badge && data.auth_action_required === "reauth") {
-    const command = REAUTH_CLI_COMMANDS[id];
+  // Ark plans are refreshed by the local arkcli binary, not by launching an
+  // app — a Qoder-specific tooltip would send users to the wrong tool.
+  if (!badge && (id === "codingPlan" || id === "agentPlan") && data.cached) {
     badge = (
       <StatusBadge
-        label={copy("limits.reauth.badge")}
+        label={copy("limits.label.antigravity_cached")}
         age={ago(data.cached_at)}
-        tone="stale"
-        tooltip={command ? copy("limits.reauth.tooltip", { command }) : null}
+        tone="cached"
+        tooltip={copy("limits.tooltip.ark_cached")}
       />
     );
   }
@@ -561,7 +766,7 @@ function renderProviderGroup(id, data, mode, expanded, onToggle) {
       tooltip={copy("limits.provenance.tooltip", { source: provenance.source, confidence: provenance.confidence })}
     />;
   }
-  return renderConfiguredProvider(id, data, title, mode, expanded, onToggle, badge);
+  return renderConfiguredProvider(id, data, title, mode, expanded, onToggle, badge, subscription, now);
 }
 
 function CopilotOtelHint({ defaultDir }) {
@@ -685,6 +890,81 @@ function OpenCodeGoSetupHint() {
   );
 }
 
+// Command Code subscription usage comes from the CLI's own alpha endpoints,
+// authenticated exactly like the `cmd` CLI itself. Two supported logins: the
+// `cmd login` session the CLI stores in ~/.commandcode/auth.json (picked up
+// with no restart), or a COMMAND_CODE_API_KEY env var. TokenTracker never
+// exposes the credential to the dashboard; the local backend sends it only to
+// Command Code's API.
+function CommandCodeSetupHint() {
+  const [copied, setCopied] = useState(false);
+  // Command lines stay identical across locales; they are copy keys per the
+  // repo i18n convention (review 594) so the setup guide and the reauth
+  // tooltip share one source of truth for `cmd login`.
+  const platform = commandCodeSetupPlatform();
+  const loginSnippet = commandCodeLoginSnippet();
+  const snippet = platform === "windows"
+    ? copy("limits.commandCode.setupHint.snippet_env_windows").replaceAll("\\n", "\n")
+    : [
+    copy("limits.commandCode.setupHint.snippet_read"),
+    copy("limits.commandCode.setupHint.snippet_export"),
+    ...(platform === "macos" ? [copy("limits.commandCode.setupHint.snippet_setenv")] : []),
+  ].join("\n");
+
+  const onCopy = async (e) => {
+    e.stopPropagation();
+    try {
+      await navigator.clipboard.writeText(snippet);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1600);
+    } catch (_e) {
+      // Clipboard can be unavailable in embedded or restricted contexts.
+    }
+  };
+
+  return (
+    <div className="mt-1.5 rounded-lg border border-oai-gray-200 dark:border-oai-gray-700/60 bg-oai-gray-50/50 dark:bg-oai-gray-900/20 p-3 text-[11px] text-oai-gray-600 dark:text-oai-gray-300">
+      <div className="text-[12px] font-semibold text-oai-gray-800 dark:text-oai-gray-100">
+        {copy("limits.commandCode.setupHint.title")}
+      </div>
+      <div className="mt-0.5 leading-snug text-oai-gray-500 dark:text-oai-gray-400">
+        {copy("limits.commandCode.setupHint.subtitle")}
+      </div>
+
+      <ol className="mt-2.5 space-y-2.5">
+        <HintStep n="1">
+          <div>{copy("limits.commandCode.setupHint.step1")}</div>
+          <pre className="mt-1.5 overflow-x-auto rounded-md bg-oai-gray-100 dark:bg-oai-gray-900/60 px-2 py-1.5 font-mono text-[10.5px] leading-relaxed whitespace-pre">
+            {loginSnippet}
+          </pre>
+        </HintStep>
+        <HintStep n="2">
+          <div>{copy("limits.commandCode.setupHint.step2")}</div>
+          <div className="mt-1.5 flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onCopy}
+              className="shrink-0 rounded-md border border-oai-gray-300 dark:border-oai-gray-700 px-2 py-0.5 text-[10.5px] text-oai-gray-700 dark:text-oai-gray-200 hover:bg-oai-gray-100 dark:hover:bg-oai-gray-800 transition-colors"
+            >
+              {copied
+                ? copy("limits.commandCode.setupHint.copied")
+                : copy("limits.commandCode.setupHint.copy")}
+            </button>
+          </div>
+          <pre className="mt-1.5 overflow-x-auto rounded-md bg-oai-gray-100 dark:bg-oai-gray-900/60 px-2 py-1.5 font-mono text-[10.5px] leading-relaxed whitespace-pre">
+            {snippet}
+          </pre>
+          <div className="mt-1 text-[10px] text-oai-gray-400 dark:text-oai-gray-500">
+            {platform === "windows" ? copy("limits.commandCode.setupHint.note_windows")
+              : platform === "linux" ? copy("limits.commandCode.setupHint.note_linux")
+                : copy("limits.commandCode.setupHint.note_app")}
+          </div>
+        </HintStep>
+      </ol>
+    </div>
+  );
+}
+
 // Ark Coding Plan (火山方舟) quota comes from the official Ark CLI (arkcli)
 // running on this machine — there is no public quota endpoint, so the CLI is
 // feature-detected at fetch time. When it is missing (or not signed in) the
@@ -751,6 +1031,69 @@ function ArkCodingPlanSetupHint() {
   );
 }
 
+function ArkAgentPlanSetupHint() {
+  const [copied, setCopied] = useState(false);
+  // Command lines stay identical across locales; only the inline comments
+  // localize. Kept as copy keys per the repo i18n convention (review 563).
+  const snippet = [
+    copy("limits.agentPlan.setupHint.snippet_install"),
+    copy("limits.agentPlan.setupHint.snippet_login"),
+    copy("limits.agentPlan.setupHint.snippet_status"),
+  ].join("\n");
+
+  const onCopy = async (e) => {
+    e.stopPropagation();
+    try {
+      await navigator.clipboard.writeText(snippet);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1600);
+    } catch (_e) {
+      // Clipboard can be unavailable in embedded or restricted contexts.
+    }
+  };
+
+  return (
+    <div className="mt-1.5 rounded-lg border border-oai-gray-200 dark:border-oai-gray-700/60 bg-oai-gray-50/50 dark:bg-oai-gray-900/20 p-3 text-[11px] text-oai-gray-600 dark:text-oai-gray-300">
+      <div className="text-[12px] font-semibold text-oai-gray-800 dark:text-oai-gray-100">{copy("limits.agentPlan.setupHint.title")}</div>
+      <div className="mt-0.5 leading-snug text-oai-gray-500 dark:text-oai-gray-400">{copy("limits.agentPlan.setupHint.subtitle")}</div>
+
+      <ol className="mt-2.5 space-y-2.5">
+        <HintStep n="1">
+          <div>{copy("limits.agentPlan.setupHint.step1")}</div>
+          <a
+            href="https://www.volcengine.com/docs/82379/2536875"
+            target="_blank"
+            rel="noreferrer"
+            onClick={(e) => e.stopPropagation()}
+            className="mt-1 inline-flex items-center gap-1 rounded-md bg-oai-brand/10 px-2 py-1 font-medium text-oai-brand hover:bg-oai-brand/15 transition-colors"
+          >
+            {copy("limits.agentPlan.setupHint.cta")}
+            <ExternalArrow />
+          </a>
+        </HintStep>
+        <HintStep n="2">
+          <div>{copy("limits.agentPlan.setupHint.step2")}</div>
+          <div className="mt-0.5 text-oai-gray-500 dark:text-oai-gray-400">{copy("limits.agentPlan.setupHint.step2_remote")}</div>
+        </HintStep>
+        <HintStep n="3">
+          <div className="flex items-center gap-2">
+            <span>{copy("limits.agentPlan.setupHint.step3")}</span>
+            <button
+              type="button"
+              onClick={onCopy}
+              className="shrink-0 rounded-md border border-oai-gray-300 dark:border-oai-gray-700 px-2 py-0.5 text-[10.5px] text-oai-gray-700 dark:text-oai-gray-200 hover:bg-oai-gray-100 dark:hover:bg-oai-gray-800 transition-colors"
+            >
+              {copied ? copy("limits.agentPlan.setupHint.copied") : copy("limits.agentPlan.setupHint.copy")}
+            </button>
+          </div>
+          <pre className="mt-1.5 overflow-x-auto rounded-md bg-oai-gray-100 dark:bg-oai-gray-900/60 px-2 py-1.5 font-mono text-[10.5px] leading-relaxed whitespace-pre">{snippet}</pre>
+          <div className="mt-1 text-[10px] text-oai-gray-400 dark:text-oai-gray-500">{copy("limits.agentPlan.setupHint.note_app")}</div>
+        </HintStep>
+      </ol>
+    </div>
+  );
+}
+
 /**
  * Width of the widest rendered row label, so every label column matches it.
  * Mirrors the macOS popover behavior: bars stay aligned without reserving
@@ -785,11 +1128,12 @@ function useWidestLabelWidth(containerRef) {
   return labelWidth;
 }
 
-export function UsageLimitsPanel({ claude, codex, cursor, gemini, kimi, kiro, grok, antigravity, copilot, zcode, opencodeGo, qoder, qoderCn, codingPlan, order, visibility, displayMode }) {
-  const dataById = { claude, codex, cursor, gemini, kimi, kiro, grok, antigravity, copilot, zcode, opencodeGo, qoder, qoderCn, codingPlan };
+export function UsageLimitsPanel({ claude, codex, cursor, gemini, kimi, kiro, grok, antigravity, copilot, zcode, opencodeGo, commandCode, qoder, qoderCn, codingPlan, agentPlan, order, visibility, displayMode, subscriptions = [], showSubscriptions = true }) {
+  const dataById = { claude, codex, cursor, gemini, kimi, kiro, grok, antigravity, copilot, zcode, opencodeGo, commandCode, qoder, qoderCn, codingPlan, agentPlan };
   const containerRef = useRef(null);
   const labelWidth = useWidestLabelWidth(containerRef);
   const [expandedId, setExpandedId] = useState(null);
+  const [now, setNow] = useState(() => Date.now());
   const effectiveOrder = Array.isArray(order) && order.length > 0 ? order : DEFAULT_ORDER;
   const effectiveMode = displayMode === LIMIT_DISPLAY_MODES.REMAINING
     ? LIMIT_DISPLAY_MODES.REMAINING
@@ -798,17 +1142,56 @@ export function UsageLimitsPanel({ claude, codex, cursor, gemini, kimi, kiro, gr
     ? copy("limits.settings.display_mode_remaining")
     : copy("limits.settings.display_mode_used");
 
+  // Refresh countdowns/remaining labels once a minute without re-fetching.
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 60000);
+    return () => clearInterval(timer);
+  }, []);
+
+  // One inline row per linked provider. Prefer the soonest still-active
+  // record; only when every record for a provider is past its date does the
+  // most recently expired one show (an expired history record must not mask a
+  // live renewal). Extra records stay manageable in the settings popover.
+  // When the user disables subscription display, skip the mapping entirely so
+  // inline badges/bars/details all disappear.
+  const subscriptionByProvider = new Map();
+  if (showSubscriptions) {
+    for (const subscription of subscriptions || []) {
+      if (!subscription?.provider) continue;
+      const endMs = new Date(subscription.nextBillingAt).getTime();
+      if (!Number.isFinite(endMs)) continue;
+      const existing = subscriptionByProvider.get(subscription.provider);
+      if (!existing) {
+        subscriptionByProvider.set(subscription.provider, subscription);
+        continue;
+      }
+      const existingMs = new Date(existing.nextBillingAt).getTime();
+      const upcoming = endMs > now;
+      const existingUpcoming = existingMs > now;
+      if (
+        (upcoming && (!existingUpcoming || existingMs > endMs)) ||
+        (!upcoming && !existingUpcoming && endMs > existingMs)
+      ) {
+        subscriptionByProvider.set(subscription.provider, subscription);
+      }
+    }
+  }
+
+  // Hiding a tool hides its limits row, but not a subscription the user
+  // entered by hand — that data keeps its row regardless of visibility prefs.
   const groups = effectiveOrder
-    .filter((id) => !visibility || visibility[id] !== false)
-    .map((id) =>
-      renderProviderGroup(
+    .filter((id) => !visibility || visibility[id] !== false || subscriptionByProvider.has(id))
+    .map((id) => {
+      return renderProviderGroup(
         id,
         dataById[id],
         effectiveMode,
         expandedId === id,
         () => setExpandedId((prev) => (prev === id ? null : id)),
-      ),
-    )
+        subscriptionByProvider.get(id) || null,
+        now,
+      );
+    })
     .filter(Boolean);
 
   return (

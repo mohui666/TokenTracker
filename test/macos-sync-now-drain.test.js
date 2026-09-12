@@ -9,7 +9,7 @@ function read(relPath) {
   return fs.readFileSync(path.join(repoRoot, relPath), "utf8");
 }
 
-test("macOS Sync Now combines a lightweight scan with cloud drain", () => {
+test("macOS Sync Now combines a lightweight scan with local drain priority", () => {
   const apiClient = read("TokenTrackerBar/TokenTrackerBar/Services/APIClient.swift");
   const viewModel = read("TokenTrackerBar/TokenTrackerBar/ViewModels/DashboardViewModel.swift");
   const refreshPolicy = read("TokenTrackerBar/TokenTrackerBar/Models/BackgroundRefreshPolicy.swift");
@@ -21,8 +21,8 @@ test("macOS Sync Now combines a lightweight scan with cloud drain", () => {
   );
   assert.match(
     apiClient,
-    /if drain \{[\s\S]*"auto":true,"background":true,"allLocalSources":true,"publishAccount":true,"drain":true[\s\S]*\} else if auto \{[\s\S]*"auto":true,"background":true,"allLocalSources":true,"publishAccount":true/,
-    "Sync Now should keep the bounded all-source scan while draining cloud uploads",
+    /if drain \{[\s\S]*"auto":true,"background":true,"allLocalSources":true,"drain":true[\s\S]*\} else if auto \{[\s\S]*"auto":true,"background":true,"allLocalSources":true/,
+    "Sync Now should keep the bounded all-source scan while waiting for local scan completion",
   );
   assert.match(
     viewModel,
