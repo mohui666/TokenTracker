@@ -12,6 +12,11 @@ on:
         required: false
         type: boolean
         default: false
+      publish:
+        description: "Publish after verification (false keeps the complete release as a draft)"
+        required: false
+        type: boolean
+        default: true
 
 concurrency:
   group: release-dmg
@@ -389,7 +394,18 @@ jobs:
             TokenTrackerLinux/package-lock.json
 
       - name: Install root dependencies
-        run: npm ci --no-audit --no-fund
+        # @mongodb-js/zstd@2.0.1's published tarball omits etc/install-zstd.sh,
+        # so npm ci is a hard failure when prebuild-install cannot fetch the
+        # GitHub napi-v4 linux-x64 binary (the compile fallback then exits 127).
+        # That download is flaky: the same lockfile and Node 20.20.2 installed
+        # cleanly for npm-publish of v1.5.16, then failed twice on the v1.5.16
+        # linux packager a few hours later. The only other root install script
+        # is esbuild (dev). This job does not run root tests or esbuild; the
+        # EmbeddedServer is installed later with --ignore-scripts and ships
+        # Node 22, which decodes zstd via zlib.zstdDecompressSync (issue #465).
+        # Skipping scripts here unblocks packaging without changing the
+        # shipped app or the Node 20 CLI's normal install path.
+        run: npm ci --no-audit --no-fund --ignore-scripts
 
       # Verifies package.json AND every managed version file, including
       # TokenTrackerLinux's Cargo.toml / Cargo.lock / tauri.conf.json / PKGBUILD.
@@ -433,6 +449,8 @@ jobs:
         run: npm ci --prefix dashboard --no-audit --no-fund
 
       - name: Build dashboard
+        env:
+          TOKENTRACKER_BUILD_PET: "1"
         run: npm run dashboard:build
 
       - name: Install Linux client dependencies
@@ -488,7 +506,8 @@ jobs:
             for required in \
               "tokentracker/bin/tracker.js" \
               "tokentracker/package.json" \
-              "tokentracker/dashboard/dist/index.html"
+              "tokentracker/dashboard/dist/index.html" \
+              "tokentracker/dashboard/dist/pet.html"
             do
               if [ ! -e "$(dirname "$node_bin")/$required" ]; then
                 echo "::error::$label is missing EmbeddedServer/$required"
@@ -503,6 +522,36 @@ jobs:
             # The bundled Node must stay executable or `serve` can never start.
             if [ ! -x "$node_bin" ]; then
               echo "::error::$label bundled Node is not executable"
+              exit 1
+            fi
+          }
+
+          # The .deb and .rpm install the GNOME top-bar extension system-wide;
+          # the AppImage can't put anything outside itself.
+          verify_gnome_extension() {
+            local label="$1" dir="$2/usr/share/gnome-shell/extensions/tokentracker@tokentracker.cc"
+            local file
+            for file in metadata.json extension.js stylesheet.css; do
+              if [ ! -f "$dir/$file" ]; then
+                echo "::error::$label is missing the GNOME extension's $file"
+                exit 1
+              fi
+            done
+          }
+
+          # The browser returns OAuth sign-in through tokentracker://. deb and rpm
+          # rely on their packaged desktop entry for that (the AppImage registers
+          # its own at runtime), so a package without it can never sign in.
+          verify_scheme_handler() {
+            local label="$1" desktop="$2/usr/share/applications/TokenTracker.desktop"
+            if [ ! -f "$desktop" ]; then
+              echo "::error::$label is missing usr/share/applications/TokenTracker.desktop"
+              exit 1
+            fi
+            if ! grep -Fxq 'MimeType=x-scheme-handler/tokentracker;' "$desktop" \
+              || ! grep -Fxq 'Exec=tokentracker-linux %u' "$desktop"; then
+              echo "::error::$label desktop entry does not register tokentracker://"
+              cat "$desktop"
               exit 1
             fi
           }
@@ -536,6 +585,8 @@ jobs:
           mkdir -p "$workdir/deb"
           dpkg-deb -x "$deb" "$workdir/deb"
           verify_payload "deb" "$workdir/deb"
+          verify_gnome_extension "deb" "$workdir/deb"
+          verify_scheme_handler "deb" "$workdir/deb"
           cp "$deb" "dist-linux/TokenTracker-linux-x86_64.deb"
 
           # --- rpm ------------------------------------------------------------
@@ -551,6 +602,8 @@ jobs:
             echo "::warning::RPM extraction returned a non-zero status; checking the extracted payload"
           fi
           verify_payload "rpm" "$workdir/rpm"
+          verify_gnome_extension "rpm" "$workdir/rpm"
+          verify_scheme_handler "rpm" "$workdir/rpm"
           cp "$rpm_pkg" "dist-linux/TokenTracker-linux-x86_64.rpm"
 
           rm -rf "$workdir"
@@ -582,8 +635,9 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     steps:
-      - name: Publish the release
+      - name: Verify every platform asset landed
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ inputs.version }}
@@ -602,4 +656,82 @@ jobs:
             fi
           done
 
+      # Checksums are produced HERE, between "all assets landed" and the un-draft, so
+      # a release is never public -- and never reachable by an updater -- without them.
+      # We hash the DOWNLOADED assets rather than each build job's local copy: that is
+      # what proves the bytes GitHub actually serves, which is the only thing a client
+      # can check. The Windows updater verifies TokenTracker-Setup.exe against this
+      # file before it executes the installer (TokenTrackerWin/UpdateIntegrity.cs).
+      #
+      # SHA256SUMS is a DERIVED seventh asset, deliberately not part of the required
+      # asset list above: that list gates the six artifacts the platform jobs build.
+      - name: Publish SHA256SUMS
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          workdir="$(mktemp -d)"
+          # OUTSIDE $workdir on purpose: a "> $workdir/SHA256SUMS" redirection is set
+          # up before find lists the directory, so the file would hash itself (empty).
+          sums="$workdir.SHA256SUMS"
+
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir "$workdir"
+          # A resumed/re-run publish would otherwise hash the previous SHA256SUMS.
+          rm -f "$workdir/SHA256SUMS"
+
+          # Standard sha256sum format ("<hash>  <name>"), sorted for a stable diff, so
+          # `sha256sum -c SHA256SUMS` works as-is next to the downloaded files.
+          ( cd "$workdir" && find . -maxdepth 1 -type f -printf '%P\n' | sort | xargs -r sha256sum ) > "$sums"
+          if [ ! -s "$sums" ]; then
+            echo "::error::Computed no checksums for $tag."
+            exit 1
+          fi
+          if grep -q ' SHA256SUMS$' "$sums"; then
+            echo "::error::SHA256SUMS listed itself."
+            exit 1
+          fi
+          cat "$sums"
+
+          cp "$sums" "$workdir/SHA256SUMS"
+          gh release upload "$tag" "$workdir/SHA256SUMS" --clobber --repo "$GITHUB_REPOSITORY"
+
+          # `gh release edit --notes` REPLACES the body, and the body here is the
+          # --generate-notes output we must keep. So read it back, drop anything from
+          # our marker on (which makes a re-run idempotent), and append the table.
+          notes="$workdir.notes.md"   # outside $workdir: nothing new may appear there
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json body --jq '.body' \
+            | awk '/^<!-- sha256sums -->$/ { exit } { print }' > "$notes"
+          {
+            echo "<!-- sha256sums -->"
+            echo
+            echo "### SHA-256 checksums"
+            echo
+            echo '```'
+            cat "$sums"
+            echo '```'
+          } >> "$notes"
+          gh release edit "$tag" --notes-file "$notes" --repo "$GITHUB_REPOSITORY"
+
+      - name: Require successful CI for the release commit
+        if: ${{ inputs.publish == true }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          runs="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$GITHUB_SHA&per_page=10")"
+          if ! jq -e --arg sha "$GITHUB_SHA" '.workflow_runs | any(.head_sha == $sha and .conclusion == "success")' <<< "$runs" >/dev/null; then
+            echo '::error::The exact release commit must pass CI on main before publication.'
+            exit 1
+          fi
+
+      - name: Flip the draft live
+        if: ${{ inputs.publish == true }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
           gh release edit "$tag" --draft=false --latest --repo "$GITHUB_REPOSITORY"

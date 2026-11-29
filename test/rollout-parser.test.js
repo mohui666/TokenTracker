@@ -61,8 +61,11 @@ const {
   resolveCraftWorkspaceRoots,
   parseGrokBuildIncremental,
   resolveGrokBuildSessions,
+  ANTIGRAVITY_CURSOR_VERSION,
+  ANTIGRAVITY_EXTRACTOR_REVISION,
   parseAntigravityIncremental,
   listAntigravitySessionFiles,
+  listAntigravityTranscriptsWithStatus,
   estimateAntigravityTokens,
   resolveAntigravityDbPath,
   extractAntigravityGenInfo,
@@ -76,6 +79,7 @@ const {
   resolveZedDbPath,
   resolveGooseDbPath,
   listRolloutFilesDeep,
+  readCodexRolloutSnapshot,
   filterColdCodexRolloutFiles,
   bucketKey,
 } = require("../src/lib/rollout");
@@ -507,6 +511,320 @@ test("listRolloutFilesDeep finds flat archived_sessions files the strict scanner
 
     const found = await listRolloutFilesDeep(tmp);
     assert.deepEqual(found.sort(), [flat, nested].sort());
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+async function compressZstdForTest(buf) {
+  // Node >=22.15 has zlib.zstdCompressSync; Node 20 (engines.node) falls back
+  // to @mongodb-js/zstd, matching production decodeDshZstd.
+  const zlib = require("node:zlib");
+  if (typeof zlib.zstdCompressSync === "function") return zlib.zstdCompressSync(buf);
+  const { compress } = require("@mongodb-js/zstd");
+  return Buffer.from(await compress(buf));
+}
+
+test("compressed Codex archives are discovered and counted once (issue #817)", async () => {
+  // Newer Codex compresses older sessions to rollout-*.jsonl.zst, both under
+  // sessions/** and flat in archived_sessions/. The scanner must discover
+  // them, decode via the shared DSH zstd machinery, and dedup by
+  // sessionUUID:timestamp so a re-sync is a no-op.
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-817-"));
+  try {
+    const uuid = "019c26ca-e6bb-7e00-b33a-2ac67a11ddb9";
+    const usage = { input_tokens: 100, cached_input_tokens: 0, output_tokens: 50, reasoning_output_tokens: 0, total_tokens: 150 };
+    const lines = [
+      JSON.stringify({ timestamp: "2026-06-09T10:00:00.000Z", type: "session_meta", payload: { id: uuid, cwd: "/tmp/proj" } }),
+      buildTokenCountLine({ ts: "2026-06-09T10:01:00.000Z", last: usage, total: usage }),
+    ];
+    const text = lines.join("\n") + "\n";
+    const compressed = await compressZstdForTest(Buffer.from(text, "utf8"));
+
+    const archiveDir = path.join(tmp, "archived_sessions");
+    await fs.mkdir(archiveDir, { recursive: true });
+    const zstPath = path.join(archiveDir, `rollout-2026-06-09T10-00-00-${uuid}.jsonl.zst`);
+    await fs.writeFile(zstPath, compressed);
+
+    const found = await listRolloutFilesDeep(archiveDir);
+    assert.ok(found.includes(zstPath), `compressed archive must be discovered, got ${JSON.stringify(found)}`);
+
+    const queuePath = path.join(tmp, "queue.jsonl");
+    const cursors = { version: 1, files: {}, updatedAt: null };
+    const first = await parseRolloutIncremental({ rolloutFiles: [zstPath], cursors, queuePath, source: "codex" });
+    assert.equal(first.eventsAggregated, 1, "compressed archive must contribute its token_count event");
+    assert.equal(cursors.files[zstPath].offset, (await fs.stat(zstPath)).size, "cursor pins the compressed size");
+
+    const second = await parseRolloutIncremental({ rolloutFiles: [zstPath], cursors, queuePath, source: "codex" });
+    assert.equal(second.eventsAggregated, 0, "unchanged archive must not re-count");
+    assert.equal(second.filesProcessed, 0, "unchanged archive must be skipped");
+
+    // Multi-frame archives (concatenated zstd frames) must decode fully.
+    const multiPath = path.join(archiveDir, `rollout-2026-06-10T10-00-00-${uuid}.jsonl.zst`);
+    await fs.writeFile(multiPath, Buffer.concat([
+      await compressZstdForTest(Buffer.from(text.slice(0, 40), "utf8")),
+      await compressZstdForTest(Buffer.from(text.slice(40), "utf8")),
+    ]));
+    const foundMulti = await listRolloutFilesDeep(archiveDir);
+    assert.ok(foundMulti.includes(multiPath), "multi-frame archive must be discovered");
+    const cursors2 = { version: 1, files: {}, updatedAt: null };
+    const multi = await parseRolloutIncremental({
+      rolloutFiles: [multiPath], cursors: cursors2, queuePath: path.join(tmp, "queue2.jsonl"), source: "codex",
+    });
+    assert.equal(multi.eventsAggregated, 1, "multi-frame archive must decode all events");
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("malformed compressed Codex archive does not abort the sync (issue #817)", async () => {
+  // A truncated .zst must return null from the snapshot reader so the sync
+  // loop keeps the prior cursor and continues with later rollout files.
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-817-bad-"));
+  try {
+    const uuid = "019c26ca-e6bb-7e00-b33a-2ac67a11ddb9";
+    const archiveDir = path.join(tmp, "archived_sessions");
+    await fs.mkdir(archiveDir, { recursive: true });
+    const badPath = path.join(archiveDir, `rollout-2026-06-09T10-00-00-${uuid}.jsonl.zst`);
+    await fs.writeFile(badPath, Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x00])); // truncated zstd magic+frame
+
+    const usage = { input_tokens: 10, cached_input_tokens: 0, output_tokens: 5, reasoning_output_tokens: 0, total_tokens: 15 };
+    const goodPath = path.join(archiveDir, `rollout-2026-06-09T11-00-00-${uuid}.jsonl`);
+    await fs.writeFile(
+      goodPath,
+      [
+        JSON.stringify({ timestamp: "2026-06-09T11:00:00.000Z", type: "session_meta", payload: { id: uuid, cwd: "/tmp/proj" } }),
+        buildTokenCountLine({ ts: "2026-06-09T11:01:00.000Z", last: usage, total: usage }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    assert.equal(await readCodexRolloutSnapshot(badPath), null, "malformed archive must yield null");
+
+    const priorCursor = {
+      inode: 424242,
+      offset: 128,
+      lastTotal: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, reasoning: 0 },
+      tokenUsageBaselines: null,
+      lastModel: "gpt-5",
+      lastServiceTier: null,
+      modelAttributionState: null,
+      updatedAt: "2026-06-09T09:00:00.000Z",
+    };
+    const cursors = { version: 1, files: { [badPath]: priorCursor }, updatedAt: null };
+    const result = await parseRolloutIncremental({
+      rolloutFiles: [badPath, goodPath],
+      cursors,
+      queuePath: path.join(tmp, "queue.jsonl"),
+      source: "codex",
+    });
+    assert.equal(result.eventsAggregated, 1, "sibling jsonl must still be parsed after a bad archive");
+    assert.deepEqual(
+      cursors.files[badPath],
+      priorCursor,
+      "soft-fail must leave the prior archive cursor untouched even when inode changed",
+    );
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("malformed compressed Codex archive throws under strict rebuild policy (issue #817)", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-817-strict-"));
+  try {
+    const uuid = "019c26ca-e6bb-7e00-b33a-2ac67a11ddb9";
+    const archiveDir = path.join(tmp, "archived_sessions");
+    await fs.mkdir(archiveDir, { recursive: true });
+    const badPath = path.join(archiveDir, `rollout-2026-06-09T10-00-00-${uuid}.jsonl.zst`);
+    await fs.writeFile(badPath, Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x00]));
+    await assert.rejects(
+      () => parseRolloutIncremental({
+        rolloutFiles: [badPath],
+        cursors: { version: 1, files: {}, updatedAt: null },
+        queuePath: path.join(tmp, "queue.jsonl"),
+        source: "codex",
+        invalidRecordPolicy: "throw",
+      }),
+      /unreadable Codex compressed archive/,
+    );
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("compressed Codex project-only rescan keeps compressed-size cursor (issue #817)", async () => {
+  // After a full sync, an expired project context must re-read cwd via the
+  // snapshot decoder — never as raw compressed bytes — and leave the cursor
+  // pinned to the compressed size so the next unchanged check still hits.
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-817-proj-"));
+  try {
+    const repoRoot = path.join(tmp, "repo");
+    await fs.mkdir(path.join(repoRoot, ".git"), { recursive: true });
+    await fs.writeFile(
+      path.join(repoRoot, ".git", "config"),
+      `[remote "origin"]\n\turl = https://github.com/acme/alpha.git\n`,
+      "utf8",
+    );
+    const uuid = "019c26ca-e6bb-7e00-b33a-2ac67a11ddb9";
+    const usage = {
+      input_tokens: 2,
+      cached_input_tokens: 0,
+      output_tokens: 3,
+      reasoning_output_tokens: 0,
+      total_tokens: 5,
+    };
+    const text = [
+      JSON.stringify({
+        timestamp: "2026-01-26T00:00:00.000Z",
+        type: "session_meta",
+        payload: { id: uuid, cwd: repoRoot },
+      }),
+      buildTokenCountLine({ ts: "2026-01-26T00:10:00.000Z", last: usage, total: usage }),
+    ].join("\n") + "\n";
+    const compressed = await compressZstdForTest(Buffer.from(text, "utf8"));
+    const archiveDir = path.join(tmp, "archived_sessions");
+    await fs.mkdir(archiveDir, { recursive: true });
+    const rolloutPath = path.join(archiveDir, `rollout-2026-01-26T00-00-00-${uuid}.jsonl.zst`);
+    await fs.writeFile(rolloutPath, compressed);
+
+    const queuePath = path.join(tmp, "queue.jsonl");
+    const projectQueuePath = path.join(tmp, "project.queue.jsonl");
+    const cursors = { version: 1, files: {}, updatedAt: null };
+    const first = await parseRolloutIncremental({
+      rolloutFiles: [rolloutPath],
+      cursors,
+      queuePath,
+      projectQueuePath,
+      source: "codex",
+    });
+    assert.equal(first.eventsAggregated, 1);
+    const compressedSize = compressed.length;
+    assert.equal(cursors.files[rolloutPath].offset, compressedSize);
+    assert.equal(cursors.files[rolloutPath].projectOffset, compressedSize);
+
+    await fs.writeFile(path.join(repoRoot, ".git", "config"), "", "utf8");
+    const second = await parseRolloutIncremental({
+      rolloutFiles: [rolloutPath],
+      cursors,
+      queuePath,
+      projectQueuePath,
+      source: "codex",
+    });
+    assert.equal(second.eventsAggregated, 0);
+    assert.equal(cursors.files[rolloutPath].offset, compressedSize,
+      "project-only rescan must not rewrite cursor to a decompressed newline offset");
+    assert.equal(cursors.files[rolloutPath].projectOffset, compressedSize);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("compressed Codex archive growth does not inflate totals (issue #817)", async () => {
+  // Same inode, larger compressed bytes: must full-rescan without retaining
+  // lastTotal, or previously counted events are applied again.
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-817-grow-"));
+  try {
+    const uuid = "019c26ca-e6bb-7e00-b33a-2ac67a11ddb9";
+    const archiveDir = path.join(tmp, "archived_sessions");
+    await fs.mkdir(archiveDir, { recursive: true });
+    const rolloutPath = path.join(archiveDir, `rollout-2026-06-09T10-00-00-${uuid}.jsonl.zst`);
+
+    function linesFor(totals) {
+      return totals.map((total, index) => {
+        const ts = `2026-06-09T10:0${index}:00.000Z`;
+        const last = index === 0
+          ? total
+          : {
+              input_tokens: total.input_tokens - totals[index - 1].input_tokens,
+              cached_input_tokens: 0,
+              output_tokens: total.output_tokens - totals[index - 1].output_tokens,
+              reasoning_output_tokens: 0,
+              total_tokens: total.total_tokens - totals[index - 1].total_tokens,
+            };
+        return [
+          index === 0
+            ? JSON.stringify({ timestamp: ts, type: "session_meta", payload: { id: uuid, cwd: "/tmp/proj" } })
+            : null,
+          buildTokenCountLine({ ts, last, total }),
+        ].filter(Boolean).join("\n");
+      }).join("\n") + "\n";
+    }
+
+    const firstTotals = [
+      { input_tokens: 100, cached_input_tokens: 0, output_tokens: 0, reasoning_output_tokens: 0, total_tokens: 100 },
+      { input_tokens: 200, cached_input_tokens: 0, output_tokens: 0, reasoning_output_tokens: 0, total_tokens: 200 },
+    ];
+    await fs.writeFile(rolloutPath, await compressZstdForTest(Buffer.from(linesFor(firstTotals), "utf8")));
+
+    const cursors = { version: 1, files: {}, updatedAt: null };
+    const queuePath = path.join(tmp, "queue.jsonl");
+    const first = await parseRolloutIncremental({
+      rolloutFiles: [rolloutPath], cursors, queuePath, source: "codex",
+    });
+    assert.equal(first.eventsAggregated, 2);
+
+    const grownTotals = [
+      ...firstTotals,
+      { input_tokens: 350, cached_input_tokens: 0, output_tokens: 0, reasoning_output_tokens: 0, total_tokens: 350 },
+    ];
+    // Rewrite in place (same path); inode may or may not change on this FS —
+    // force same-inode semantics by restoring the cursor inode after write.
+    const prevInode = cursors.files[rolloutPath].inode;
+    await fs.writeFile(rolloutPath, await compressZstdForTest(Buffer.from(linesFor(grownTotals), "utf8")));
+    cursors.files[rolloutPath].inode = prevInode;
+
+    const second = await parseRolloutIncremental({
+      rolloutFiles: [rolloutPath], cursors, queuePath, source: "codex",
+    });
+    assert.equal(second.eventsAggregated, 1, "only the new event should aggregate");
+
+    const queued = (await fs.readFile(queuePath, "utf8")).trim().split("\n").filter(Boolean).map(JSON.parse);
+    const latest = queued[queued.length - 1];
+    assert.equal(latest.total_tokens, 350, "lifetime total must be 350 not 450");
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("unchanged compressed archive with publicRepoResolver does not inflate (issue #817)", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-817-resolver-"));
+  try {
+    const uuid = "019c26ca-e6bb-7e00-b33a-2ac67a11ddb9";
+    const archiveDir = path.join(tmp, "archived_sessions");
+    await fs.mkdir(archiveDir, { recursive: true });
+    const usage = { input_tokens: 100, cached_input_tokens: 0, output_tokens: 0, reasoning_output_tokens: 0, total_tokens: 100 };
+    const usage2 = { input_tokens: 200, cached_input_tokens: 0, output_tokens: 0, reasoning_output_tokens: 0, total_tokens: 200 };
+    const textBody = [
+      JSON.stringify({ timestamp: "2026-06-09T10:00:00.000Z", type: "session_meta", payload: { id: uuid, cwd: "/tmp/proj" } }),
+      buildTokenCountLine({ ts: "2026-06-09T10:01:00.000Z", last: usage, total: usage }),
+      buildTokenCountLine({
+        ts: "2026-06-09T10:02:00.000Z",
+        last: {
+          input_tokens: 100, cached_input_tokens: 0, output_tokens: 0,
+          reasoning_output_tokens: 0, total_tokens: 100,
+        },
+        total: usage2,
+      }),
+    ].join("\n") + "\n";
+    const rolloutPath = path.join(archiveDir, `rollout-2026-06-09T10-00-00-${uuid}.jsonl.zst`);
+    await fs.writeFile(rolloutPath, await compressZstdForTest(Buffer.from(textBody, "utf8")));
+
+    const cursors = { version: 1, files: {}, updatedAt: null };
+    const queuePath = path.join(tmp, "queue.jsonl");
+    const projectQueuePath = path.join(tmp, "project.queue.jsonl");
+    const resolver = async () => ({ owner: "acme", name: "proj", host: "github.com" });
+
+    await parseRolloutIncremental({
+      rolloutFiles: [rolloutPath], cursors, queuePath, projectQueuePath, source: "codex",
+      publicRepoResolver: resolver,
+    });
+    const before = cursors.files[rolloutPath].lastTotal.total_tokens;
+    await parseRolloutIncremental({
+      rolloutFiles: [rolloutPath], cursors, queuePath, projectQueuePath, source: "codex",
+      publicRepoResolver: resolver,
+    });
+    assert.equal(cursors.files[rolloutPath].lastTotal.total_tokens, before);
+    assert.equal(before, 200);
   } finally {
     await fs.rm(tmp, { recursive: true, force: true });
   }
@@ -1541,6 +1859,66 @@ test("filterColdCodexRolloutFiles skips historical EOF Codex files without statt
       [recentPath, otherSourcePath],
     );
     assert.equal(rolloutStats, 0);
+  } finally {
+    fs.stat = realStat;
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("filterColdCodexRolloutFiles re-reads a recent cold rollout that grew past its cursor (#592)", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-rollout-"));
+  const realStat = fs.stat;
+  try {
+    // nowMs is 2026-07-05 local; a session created 07-02 is outside the two-day
+    // active window but well inside the growth-stat window.
+    const now = new Date(2026, 6, 5, 12, 0, 0).getTime();
+    const dayDir = path.join(tmp, ".codex", "sessions", "2026", "07", "02");
+    await fs.mkdir(dayDir, { recursive: true });
+    const grownPath = path.join(dayDir, "rollout-2026-07-02T09-00-00-019f16bd-aaaa-7222-8333-444444444444.jsonl");
+    const eofPath = path.join(dayDir, "rollout-2026-07-02T10-00-00-019f16bd-bbbb-7222-8333-444444444444.jsonl");
+    const ancientPath = path.join(
+      tmp, ".codex", "sessions", "2026", "01", "01",
+      "rollout-2026-01-01T00-00-00-019f16bd-cccc-7222-8333-444444444444.jsonl",
+    );
+    // A rollout from today keeps 07-02 out of the "newest date present" slot,
+    // which activeCodexRolloutDates always treats as active.
+    const todayPath = path.join(
+      tmp, ".codex", "sessions", "2026", "07", "05",
+      "rollout-2026-07-05T08-00-00-019f16bd-dddd-7222-8333-444444444444.jsonl",
+    );
+    await fs.writeFile(grownPath, "x".repeat(200));
+    await fs.writeFile(eofPath, "x".repeat(123));
+    let rolloutStats = 0;
+    fs.stat = async function countedStat(target, ...args) {
+      if (String(target).endsWith(".jsonl")) rolloutStats += 1;
+      return realStat.call(this, target, ...args);
+    };
+
+    const filtered = await filterColdCodexRolloutFiles({
+      rolloutFiles: [
+        { path: grownPath, source: "codex" },
+        { path: eofPath, source: "codex" },
+        { path: ancientPath, source: "codex" },
+        { path: todayPath, source: "codex" },
+      ],
+      cursors: {
+        files: {
+          [grownPath]: { offset: 123, projectOffset: 123 },
+          [eofPath]: { offset: 123, projectOffset: 123 },
+          [ancientPath]: { offset: 123, projectOffset: 123 },
+          [todayPath]: { offset: 5, projectOffset: 5 },
+        },
+      },
+      projectEnabled: false,
+      nowMs: now,
+    });
+
+    // The grown file is parsed again (from its offset) alongside today's; the
+    // file still at EOF and the ancient one are skipped. Only the two recent
+    // cold files were stat'ed — the ancient file waits for the daily audit.
+    assert.deepEqual(filtered.rolloutFiles.map((entry) => entry.path), [grownPath, todayPath]);
+    assert.equal(filtered.skipped, 2);
+    assert.equal(rolloutStats, 2);
   } finally {
     fs.stat = realStat;
     await fs.rm(tmp, { recursive: true, force: true });
@@ -3123,6 +3501,77 @@ test("parseCursorApiIncremental treats Cursor CSV as authoritative and replaces 
   }
 });
 
+test("parseCursorApiIncremental keeps request-only rows as 1-request records (issue #998)", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-cursor-request-only-"));
+  try {
+    const queuePath = path.join(tmp, "queue.jsonl");
+    const cursors = { version: 1, files: {}, updatedAt: null };
+
+    const result = await parseCursorApiIncremental({
+      records: [
+        {
+          date: "2026-10-01T08:00:00.000Z",
+          model: "grok-bot-automation",
+          kind: "Included",
+          inputTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          outputTokens: 0,
+          totalTokens: 0,
+        },
+      ],
+      cursors,
+      queuePath,
+      source: "cursor",
+    });
+    assert.equal(result.eventsAggregated, 1);
+
+    const queued = await readJsonLines(queuePath);
+    assert.equal(queued.length, 1);
+    assert.equal(queued[0].conversation_count, 1);
+    assert.equal(queued[0].total_tokens, 0);
+    assert.equal(
+      cursors.hourly.buckets["cursor|grok-bot-automation|2026-10-01T08:00:00.000Z"].totals
+        .conversation_count,
+      1,
+    );
+    assert.equal(cursors.cursorApi.lastRecordTimestamp, "2026-10-01T08:00:00.000Z");
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("parseCursorApiIncremental still skips all-zero rows without a model identity", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-cursor-degenerate-"));
+  try {
+    const queuePath = path.join(tmp, "queue.jsonl");
+    const cursors = { version: 1, files: {}, updatedAt: null };
+
+    const result = await parseCursorApiIncremental({
+      records: [
+        {
+          date: "2026-10-01T08:00:00.000Z",
+          model: "",
+          kind: "Included",
+          inputTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          outputTokens: 0,
+          totalTokens: 0,
+        },
+      ],
+      cursors,
+      queuePath,
+      source: "cursor",
+    });
+    assert.equal(result.eventsAggregated, 0);
+    assert.equal(result.bucketsQueued, 0);
+    assert.equal((await readJsonLines(queuePath)).length, 0);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
 test("parseCursorApiIncremental preserves history older than a windowed/truncated export", async () => {
   // Guard (2026-06 audit): the wipe-then-refill design assumes the Cursor
   // export is full-history. If the endpoint ever returns a windowed export
@@ -3526,8 +3975,29 @@ test("readZcodeDbMessages preserves legacy history before native model_usage beg
       id: "legacy-covered-by-native",
       time: { created: 1787105605912, completed: 1787105665912 },
     };
+    // ZCode renamed the assistant-message field providerID -> providerId
+    // (lowercase d, ~2026-09, issue #1008). Post-rename rows only carry the new
+    // spelling and must still count as native history; the bundled sub-agent
+    // blocklist (#216) keeps applying to the new spelling.
+    const legacyRenamedField = {
+      id: "legacy-renamed-field",
+      sessionID: "session-real",
+      role: "assistant",
+      providerId: "account:bigmodel-coding-plan",
+      modelId: "GLM-5.3",
+      time: { created: 1784000000000, completed: 1784000060000 },
+      tokens: { input: 50, output: 8, reasoning: 0, cache: { read: 12, write: 0 } },
+    };
+    const legacyRenamedSubagent = {
+      ...legacyRenamedField,
+      id: "legacy-renamed-subagent",
+      providerId: "openai",
+      modelId: "gpt-5",
+    };
     const beforeJson = JSON.stringify(legacyBeforeNative).replace(/'/g, "''");
     const coveredJson = JSON.stringify(legacyCoveredByNative).replace(/'/g, "''");
+    const renamedJson = JSON.stringify(legacyRenamedField).replace(/'/g, "''");
+    const renamedSubagentJson = JSON.stringify(legacyRenamedSubagent).replace(/'/g, "''");
     runSqliteWrite(dbPath, `
       CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT NOT NULL);
       CREATE TABLE message (
@@ -3555,6 +4025,8 @@ test("readZcodeDbMessages preserves legacy history before native model_usage beg
       INSERT INTO session VALUES ('session-real', '/real/project');
       INSERT INTO message VALUES
         ('legacy-before-native', 'session-real', 1781514000000, 1781514060000, '${beforeJson}'),
+        ('legacy-renamed-field', 'session-real', 1784000000000, 1784000060000, '${renamedJson}'),
+        ('legacy-renamed-subagent', 'session-real', 1784000060000, 1784000120000, '${renamedSubagentJson}'),
         ('legacy-covered-by-native', 'session-real', 1787105605912, 1787105665912, '${coveredJson}');
       INSERT INTO model_usage VALUES
         ('native', 'logical-native', 0, 'session-real', 'builtin:zai-start-plan', 'GLM-5.3',
@@ -3562,9 +4034,15 @@ test("readZcodeDbMessages preserves legacy history before native model_usage beg
     `);
 
     const rows = readZcodeDbMessages(dbPath);
-    assert.deepEqual(rows.map((row) => row.id), ["legacy-before-native", "native"]);
+    assert.deepEqual(rows.map((row) => row.id), [
+      "legacy-before-native",
+      "legacy-renamed-field",
+      "native",
+    ]);
     assert.equal(rows[0].data.modelID, "GLM-5.2");
-    assert.equal(rows[1].data.modelID, "GLM-5.3");
+    assert.equal(rows[1].data.modelId, "GLM-5.3");
+    assert.equal(rows[1].data.providerId, "account:bigmodel-coding-plan");
+    assert.equal(rows[2].data.modelID, "GLM-5.3");
   } finally {
     await fs.rm(tmp, { recursive: true, force: true });
   }
@@ -4023,6 +4501,7 @@ test("parseOpencodeIncremental updates totals after message rewrite with new tok
     await fs.writeFile(messagePath, JSON.stringify(messageV1), "utf8");
     const res = await parseOpencodeIncremental({ messageFiles: [messagePath], cursors, queuePath });
     assert.equal(res.bucketsQueued, 1);
+    const before = await fs.stat(messagePath);
 
     await fs.rm(messagePath);
     const messageV2 = buildOpencodeMessage({
@@ -4030,6 +4509,15 @@ test("parseOpencodeIncremental updates totals after message rewrite with new tok
       tokens: { input: 8, output: 0, reasoning: 0, cached: 0 },
     });
     await fs.writeFile(messagePath, JSON.stringify(messageV2), "utf8");
+    await fs.utimes(messagePath, before.atime, before.mtime);
+    const collision = await fs.stat(messagePath);
+    Object.assign(cursors.files[messagePath], {
+      inode: collision.ino,
+      size: collision.size,
+      mtimeMs: collision.mtimeMs,
+      ctimeMs: collision.ctimeMs,
+      nlink: collision.nlink,
+    });
 
     const resAgain = await parseOpencodeIncremental({
       messageFiles: [messagePath],
@@ -4381,7 +4869,7 @@ test("parseRolloutIncremental persists selected-model state and bills an observe
   }
 });
 
-test("parseRolloutIncremental backfills unknown into dominant known model", async () => {
+test("parseRolloutIncremental every-code backfills unknown into dominant known model", async () => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-rollout-"));
   try {
     const rolloutPath = path.join(tmp, "rollout-test.jsonl");
@@ -4444,7 +4932,7 @@ test("parseRolloutIncremental backfills unknown into dominant known model", asyn
 
     await fs.writeFile(rolloutPath, lines.join("\n") + "\n", "utf8");
 
-    const res = await parseRolloutIncremental({ rolloutFiles: [rolloutPath], cursors, queuePath });
+    const res = await parseRolloutIncremental({ rolloutFiles: [rolloutPath], cursors, queuePath, source: "every-code" });
     assert.equal(res.bucketsQueued, 2);
 
     const queued = await readJsonLines(queuePath);
@@ -4463,7 +4951,7 @@ test("parseRolloutIncremental backfills unknown into dominant known model", asyn
   }
 });
 
-test("parseRolloutIncremental chooses dominant model deterministically on tie", async () => {
+test("parseRolloutIncremental every-code chooses dominant model deterministically on tie", async () => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-rollout-"));
   try {
     const rolloutPath = path.join(tmp, "rollout-test.jsonl");
@@ -4520,7 +5008,7 @@ test("parseRolloutIncremental chooses dominant model deterministically on tie", 
 
     await fs.writeFile(rolloutPath, lines.join("\n") + "\n", "utf8");
 
-    const res = await parseRolloutIncremental({ rolloutFiles: [rolloutPath], cursors, queuePath });
+    const res = await parseRolloutIncremental({ rolloutFiles: [rolloutPath], cursors, queuePath, source: "every-code" });
     assert.equal(res.bucketsQueued, 2);
 
     const queued = await readJsonLines(queuePath);
@@ -4779,7 +5267,7 @@ test("parseRolloutIncremental retracts prior every-code alignment when target ch
   }
 });
 
-test("parseRolloutIncremental retracts unknown when known model appears later", async () => {
+test("parseRolloutIncremental every-code retracts unknown when known model appears later", async () => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-rollout-"));
   try {
     const rolloutPath = path.join(tmp, "rollout-test.jsonl");
@@ -4817,7 +5305,7 @@ test("parseRolloutIncremental retracts unknown when known model appears later", 
     ];
     await fs.writeFile(rolloutPath, lines.join("\n") + "\n", "utf8");
 
-    let res = await parseRolloutIncremental({ rolloutFiles: [rolloutPath], cursors, queuePath });
+    let res = await parseRolloutIncremental({ rolloutFiles: [rolloutPath], cursors, queuePath, source: "every-code" });
     assert.equal(res.bucketsQueued, 1);
 
     let queued = await readJsonLines(queuePath);
@@ -4831,7 +5319,7 @@ test("parseRolloutIncremental retracts unknown when known model appears later", 
     ];
     await fs.appendFile(rolloutPath, append.join("\n") + "\n", "utf8");
 
-    res = await parseRolloutIncremental({ rolloutFiles: [rolloutPath], cursors, queuePath });
+    res = await parseRolloutIncremental({ rolloutFiles: [rolloutPath], cursors, queuePath, source: "every-code" });
     assert.equal(res.bucketsQueued, 2);
 
     queued = await readJsonLines(queuePath);
@@ -4943,6 +5431,47 @@ test("parseRolloutIncremental recomputes every-code alignment on codex-only upda
     const byModel = new Map(everyDelta.map((row) => [row.model, row]));
     assert.equal(byModel.get("gpt-4o")?.total_tokens, 0);
     assert.equal(byModel.get("gpt-4o-mini")?.total_tokens, everyUsage.total_tokens);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("parseClaudeIncremental skips OmO-mirrored sdk-ts external Claude SDK usage", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-claude-omo-"));
+  try {
+    const claudePath = path.join(tmp, "agent-claude.jsonl");
+    const queuePath = path.join(tmp, "queue.jsonl");
+    const cursors = { version: 1, files: {}, updatedAt: null };
+    const model = "claude-opus-5-5";
+    const lines = [
+      buildClaudeUsageLine({
+        ts: "2026-09-27T06:30:00.000Z",
+        input: 1000,
+        output: 500,
+        model,
+        entrypoint: "sdk-ts",
+        userType: "external",
+        msgId: "msg-omo-mirror",
+      }),
+      buildClaudeUsageLine({
+        ts: "2026-09-27T06:35:00.000Z",
+        input: 200,
+        output: 50,
+        model,
+        entrypoint: "cli",
+        msgId: "msg-real-claude",
+      }),
+    ];
+    await fs.writeFile(claudePath, lines.join("\n") + "\n", "utf8");
+    const res = await parseClaudeIncremental({
+      projectFiles: [{ path: claudePath, source: "claude" }],
+      cursors,
+      queuePath,
+    });
+    assert.equal(res.eventsAggregated, 1);
+    const queued = await readJsonLines(queuePath);
+    assert.equal(queued.length, 1);
+    assert.equal(queued[0].input_tokens, 200);
   } finally {
     await fs.rm(tmp, { recursive: true, force: true });
   }
@@ -5559,6 +6088,8 @@ function buildClaudeUsageLine({
   cacheRead,
   msgId,
   requestId,
+  entrypoint,
+  userType,
 }) {
   const obj = {
     timestamp: ts,
@@ -5575,6 +6106,8 @@ function buildClaudeUsageLine({
   };
   if (typeof msgId === "string") obj.message.id = msgId;
   if (typeof requestId === "string") obj.requestId = requestId;
+  if (typeof entrypoint === "string") obj.entrypoint = entrypoint;
+  if (typeof userType === "string") obj.userType = userType;
   return JSON.stringify(obj);
 }
 
@@ -9021,7 +9554,7 @@ test("parseKiroCliIncremental parses Kiro CLI 2.13 event sessions with per-turn 
       JSON.stringify({
         id: "sess_54d63bb9-e719-461e-a3b0-52ba957d6fb9",
         modelId: "auto",
-        createdAt: "2026-07-22T03:24:00.000Z",
+        createdAt: "2026-10-15T03:24:00.000Z",
       }),
     );
     const messagesPath = path.join(sessionDir, "messages.jsonl");
@@ -9029,17 +9562,17 @@ test("parseKiroCliIncremental parses Kiro CLI 2.13 event sessions with per-turn 
       const events = [
         {
           id: "user-1",
-          timestamp: "2026-07-22T03:24:03.717Z",
+          timestamp: "2026-10-15T03:24:03.717Z",
           payload: { type: "user", content: "u".repeat(400) },
         },
         {
           id: "exec-1-turn-start",
-          timestamp: "2026-07-22T03:24:04.000Z",
+          timestamp: "2026-10-15T03:24:04.000Z",
           payload: { type: "turn_start", executionId: "exec-1" },
         },
         {
           id: "exec-1-reasoning",
-          timestamp: "2026-07-22T03:24:05.000Z",
+          timestamp: "2026-10-15T03:24:05.000Z",
           payload: {
             type: "assistant",
             operationType: "Reasoning",
@@ -9050,7 +9583,7 @@ test("parseKiroCliIncremental parses Kiro CLI 2.13 event sessions with per-turn 
         },
         {
           id: "exec-1-tool-call",
-          timestamp: "2026-07-22T03:24:05.200Z",
+          timestamp: "2026-10-15T03:24:05.200Z",
           payload: {
             type: "tool_call",
             executionId: "exec-1",
@@ -9061,7 +9594,7 @@ test("parseKiroCliIncremental parses Kiro CLI 2.13 event sessions with per-turn 
         // model request — must be counted as input chars, not skipped.
         {
           id: "exec-1-tool-result",
-          timestamp: "2026-07-22T03:24:05.500Z",
+          timestamp: "2026-10-15T03:24:05.500Z",
           payload: {
             type: "tool_result",
             executionId: "exec-1",
@@ -9070,7 +9603,7 @@ test("parseKiroCliIncremental parses Kiro CLI 2.13 event sessions with per-turn 
         },
         {
           id: "exec-1-say",
-          timestamp: "2026-07-22T03:24:06.000Z",
+          timestamp: "2026-10-15T03:24:06.000Z",
           payload: {
             type: "assistant",
             operationType: "Say",
@@ -9080,14 +9613,14 @@ test("parseKiroCliIncremental parses Kiro CLI 2.13 event sessions with per-turn 
         },
         {
           id: "exec-1-turn-end",
-          timestamp: "2026-07-22T03:24:07.000Z",
+          timestamp: "2026-10-15T03:24:07.000Z",
           payload: { type: "turn_end", executionId: "exec-1" },
         },
         // Credits are billing metadata and may arrive after turn_end. Keep
         // their attribution independent from the token turn state machine.
         {
           id: "exec-1-usage",
-          timestamp: "2026-07-22T03:24:07.500Z",
+          timestamp: "2026-10-15T03:24:07.500Z",
           payload: {
             type: "usage_summary",
             executionId: "exec-1",
@@ -9099,17 +9632,17 @@ test("parseKiroCliIncremental parses Kiro CLI 2.13 event sessions with per-turn 
         },
         {
           id: "user-2",
-          timestamp: "2026-07-22T03:25:00.000Z",
+          timestamp: "2026-10-15T03:25:00.000Z",
           payload: { type: "user", content: "v".repeat(200) },
         },
         {
           id: "exec-2-turn-start",
-          timestamp: "2026-07-22T03:25:01.000Z",
+          timestamp: "2026-10-15T03:25:01.000Z",
           payload: { type: "turn_start", executionId: "exec-2" },
         },
         {
           id: "exec-2-say",
-          timestamp: "2026-07-22T03:25:02.000Z",
+          timestamp: "2026-10-15T03:25:02.000Z",
           payload: {
             type: "assistant",
             operationType: "Say",
@@ -9122,7 +9655,7 @@ test("parseKiroCliIncremental parses Kiro CLI 2.13 event sessions with per-turn 
         // perturb the char approximation (#366 Problem 2 is tracked apart).
         {
           id: "exec-2-usage",
-          timestamp: "2026-07-22T03:25:03.000Z",
+          timestamp: "2026-10-15T03:25:03.000Z",
           payload: {
             type: "usage_summary",
             executionId: "exec-2",
@@ -9190,8 +9723,11 @@ test("parseKiroCliIncremental parses Kiro CLI 2.13 event sessions with per-turn 
     assert.equal(firstCredits.record_count, 2);
     assert.equal(firstCredits.session_count, 1);
     assert.equal(firstCredits.file_count, 1);
-    assert.equal(firstCredits.latest_at, "2026-07-22T03:25:03.000Z");
-    assert.equal((await fs.stat(creditsPath)).mode & 0o777, 0o600);
+    assert.equal(firstCredits.latest_at, "2026-10-15T03:25:03.000Z");
+    // POSIX mode bits do not describe Windows NTFS access permissions.
+    if (process.platform !== "win32") {
+      assert.equal((await fs.stat(creditsPath)).mode & 0o777, 0o600);
+    }
 
     const second = await rolloutModule.parseKiroCliIncremental({
       cursors,
@@ -9880,6 +10416,131 @@ test("parseOmpIncremental parses a single session and queues correct 30-min buck
     assert.equal(queued[0].output_tokens, 20);
     assert.equal(queued[0].total_tokens, 120);
     assert.equal(queued[0].hour_start, "2026-04-05T14:00:00.000Z");
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("parseOmpIncremental skips an oversized record and still counts usage after it", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tt-omp-"));
+  try {
+    const sessionsDir = path.join(tmp, "sessions", "--test--");
+    await fs.mkdir(sessionsDir, { recursive: true });
+    const filePath = path.join(sessionsDir, "session.jsonl");
+    const queuePath = path.join(tmp, "queue.jsonl");
+    const cursors = { version: 1, files: {}, updatedAt: null };
+    const maxRecordBytes = 1024;
+    const ts = Date.UTC(2026, 9, 1, 8, 10);
+    const toolResult = JSON.stringify({
+      type: "message",
+      id: "big00001",
+      message: {
+        role: "toolResult",
+        toolName: "eval",
+        content: [{ type: "text", text: "x".repeat(4096) }],
+      },
+    });
+    const assistant = buildOmpAssistantLine({
+      id: "use00001",
+      model: "claude-sonnet-4-5",
+      input: 100,
+      output: 20,
+      timestamp: ts,
+      totalTokens: 120,
+    });
+    assert.ok(Buffer.byteLength(toolResult, "utf8") > maxRecordBytes);
+    assert.ok(Buffer.byteLength(assistant, "utf8") <= maxRecordBytes);
+    await fs.writeFile(
+      filePath,
+      [buildOmpSessionHeader(), toolResult, assistant].join("\n") + "\n",
+      "utf8",
+    );
+
+    const first = await parseOmpIncremental({
+      sessionFiles: [filePath],
+      cursors,
+      queuePath,
+      maxRecordBytes,
+    });
+    assert.equal(first.eventsAggregated, 1);
+    const queued = await readJsonLines(queuePath);
+    assert.equal(queued.length, 1);
+    assert.equal(queued[0].source, "omp");
+    assert.equal(queued[0].model, "claude-sonnet-4-5");
+    assert.equal(queued[0].input_tokens, 100);
+    assert.equal(queued[0].output_tokens, 20);
+    assert.equal(queued[0].total_tokens, 120);
+    assert.equal(queued[0].hour_start, "2026-10-01T08:00:00.000Z");
+    const fileSize = (await fs.stat(filePath)).size;
+    assert.equal(cursors.omp.fileOffsets[filePath].size, fileSize);
+
+    const second = await parseOmpIncremental({
+      sessionFiles: [filePath],
+      cursors,
+      queuePath,
+      maxRecordBytes,
+    });
+    assert.equal(second.eventsAggregated, 0);
+    assert.equal((await readJsonLines(queuePath)).length, 1);
+    assert.equal(cursors.omp.fileOffsets[filePath].size, fileSize);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("parseOmpIncremental retries a half-written final record", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tt-omp-"));
+  try {
+    const sessionsDir = path.join(tmp, "sessions", "--test--");
+    await fs.mkdir(sessionsDir, { recursive: true });
+    const filePath = path.join(sessionsDir, "session.jsonl");
+    const queuePath = path.join(tmp, "queue.jsonl");
+    const cursors = { version: 1, files: {}, updatedAt: null };
+    const ts = Date.UTC(2026, 9, 1, 8, 10);
+    const assistantA = buildOmpAssistantLine({
+      id: "use0000a",
+      model: "claude-sonnet-4-5",
+      input: 100,
+      output: 20,
+      timestamp: ts,
+      totalTokens: 120,
+    });
+    const assistantB = buildOmpAssistantLine({
+      id: "use0000b",
+      model: "claude-sonnet-4-5",
+      input: 50,
+      output: 10,
+      timestamp: ts + 60_000,
+      totalTokens: 60,
+    });
+    const completePrefix = [buildOmpSessionHeader(), assistantA].join("\n") + "\n";
+    const splitAt = Math.floor(assistantB.length / 2);
+    const partialB = assistantB.slice(0, splitAt);
+    assert.throws(() => JSON.parse(partialB), SyntaxError);
+    await fs.writeFile(filePath, completePrefix + partialB, "utf8");
+
+    const first = await parseOmpIncremental({ sessionFiles: [filePath], cursors, queuePath });
+    assert.equal(first.eventsAggregated, 1);
+    assert.equal(cursors.omp.fileOffsets[filePath].size, Buffer.byteLength(completePrefix, "utf8"));
+    const queuedFirst = await readJsonLines(queuePath);
+    assert.equal(queuedFirst.length, 1);
+    assert.equal(queuedFirst[0].input_tokens, 100);
+    assert.equal(queuedFirst[0].output_tokens, 20);
+    assert.equal(queuedFirst[0].total_tokens, 120);
+    assert.equal(queuedFirst[0].hour_start, "2026-10-01T08:00:00.000Z");
+
+    await fs.appendFile(filePath, assistantB.slice(splitAt) + "\n", "utf8");
+    const second = await parseOmpIncremental({ sessionFiles: [filePath], cursors, queuePath });
+    assert.equal(second.eventsAggregated, 1);
+    assert.equal(cursors.omp.fileOffsets[filePath].size, (await fs.stat(filePath)).size);
+    const queuedSecond = await readJsonLines(queuePath);
+    const latest = queuedSecond.at(-1);
+    assert.equal(latest.source, "omp");
+    assert.equal(latest.model, "claude-sonnet-4-5");
+    assert.equal(latest.hour_start, "2026-10-01T08:00:00.000Z");
+    assert.equal(latest.input_tokens, 150);
+    assert.equal(latest.output_tokens, 30);
+    assert.equal(latest.total_tokens, 180);
   } finally {
     await fs.rm(tmp, { recursive: true, force: true });
   }
@@ -11396,7 +12057,7 @@ test("parseGrokBuildIncremental reads Grok updates metadata by event timestamp",
     assert.equal(queued[1].input_tokens, 120);
     assert.equal(queued[1].output_tokens, 30);
     assert.equal(queued[1].conversation_count, 2);
-    assert.equal(cursors.grok.version, 5);
+    assert.equal(cursors.grok.version, 6);
     assert.equal(cursors.grok.sessionSnapshots["grok-session-updates"].totalTokens, 250);
     assert.equal(cursors.grok.sessionSnapshots["grok-session-updates"].source, "updates");
     assert.equal(cursors.grok.sessionSnapshots["grok-session-updates"].lastEventId, "evt-2");
@@ -11730,7 +12391,7 @@ test("parseGrokBuildIncremental upgrades legacy Grok cursor by rebuilding from u
       queuePath,
     });
     assert.ok(firstRun.eventsAggregated >= 1);
-    assert.equal(cursors.grok.version, 5);
+    assert.equal(cursors.grok.version, 6);
     assert.equal(cursors.grok.sessionSnapshots["grok-session-v2"].totalTokens, 250);
 
     // Second sync must not double-count the rebuilt totals.
@@ -12179,6 +12840,15 @@ test("listAntigravitySessionFiles discovers transcripts across sibling 2.0 brain
       "logs",
       "transcript.jsonl",
     );
+    const insidersTranscript = path.join(
+      tmp,
+      "antigravity-insiders",
+      "brain",
+      "session-insiders",
+      ".system_generated",
+      "logs",
+      "transcript.jsonl",
+    );
     const cliTranscript = path.join(
       tmp,
       "antigravity-cli",
@@ -12188,7 +12858,7 @@ test("listAntigravitySessionFiles discovers transcripts across sibling 2.0 brain
       "logs",
       "transcript.jsonl",
     );
-    for (const p of [legacyTranscript, ideTranscript, cliTranscript]) {
+    for (const p of [legacyTranscript, ideTranscript, insidersTranscript, cliTranscript]) {
       await fs.mkdir(path.dirname(p), { recursive: true });
       await fs.writeFile(p, "");
     }
@@ -12196,14 +12866,33 @@ test("listAntigravitySessionFiles discovers transcripts across sibling 2.0 brain
     const dirs = [
       path.join(tmp, "antigravity", "brain"),
       path.join(tmp, "antigravity-ide", "brain"),
+      path.join(tmp, "antigravity-insiders", "brain"),
       path.join(tmp, "antigravity-cli", "brain"),
       path.join(tmp, "antigravity-missing", "brain"),
     ];
     const results = await Promise.all(dirs.map((d) => listAntigravitySessionFiles(d)));
     const all = results.flat();
 
-    assert.deepEqual(all.sort(), [cliTranscript, ideTranscript, legacyTranscript].sort());
-    assert.deepEqual(results[3], []);
+    assert.deepEqual(
+      all.sort(),
+      [cliTranscript, ideTranscript, insidersTranscript, legacyTranscript].sort(),
+    );
+    assert.deepEqual(results[4], []);
+
+    const inventory = await listAntigravityTranscriptsWithStatus(tmp);
+    assert.deepEqual(inventory.files.sort(), all.sort());
+    assert.equal(inventory.complete, true);
+
+    await fs.rm(path.join(tmp, "antigravity-cli"), { recursive: true, force: true });
+    const partialInventory = await listAntigravityTranscriptsWithStatus(
+      tmp,
+      new Set([cliTranscript]),
+    );
+    assert.deepEqual(
+      partialInventory.files.sort(),
+      [legacyTranscript, ideTranscript, insidersTranscript].sort(),
+    );
+    assert.equal(partialInventory.complete, false);
   } finally {
     await fs.rm(tmp, { recursive: true, force: true });
   }
@@ -12540,7 +13229,17 @@ function encodeAntigravityTestVi(f, val) {
   return Buffer.concat([encodeAntigravityTestTag(f, 0), encodeAntigravityTestVarint(val)]);
 }
 
-function buildAntigravityTestProto({ model, contextTokens, lastStepIndex }) {
+function buildAntigravityTestProto({
+  model,
+  contextTokens,
+  lastStepIndex,
+  systemTokens,
+  uncachedInput,
+  cachedInput,
+  outputTokens,
+  textOutput,
+  reasoningOutput,
+}) {
   const parts = [];
   if (model) parts.push(encodeAntigravityTestLd(19, model));
   if (Number.isFinite(contextTokens)) {
@@ -12548,6 +13247,23 @@ function buildAntigravityTestProto({ model, contextTokens, lastStepIndex }) {
     const f10 = encodeAntigravityTestLd(10, f1);
     const f9 = encodeAntigravityTestLd(9, f10);
     parts.push(f9);
+  }
+  if (
+    Number.isFinite(systemTokens) ||
+    Number.isFinite(uncachedInput) ||
+    Number.isFinite(cachedInput) ||
+    Number.isFinite(outputTokens) ||
+    Number.isFinite(textOutput) ||
+    Number.isFinite(reasoningOutput)
+  ) {
+    const f4Parts = [];
+    if (Number.isFinite(systemTokens)) f4Parts.push(encodeAntigravityTestVi(1, systemTokens));
+    if (Number.isFinite(uncachedInput)) f4Parts.push(encodeAntigravityTestVi(2, uncachedInput));
+    if (Number.isFinite(outputTokens)) f4Parts.push(encodeAntigravityTestVi(3, outputTokens));
+    if (Number.isFinite(cachedInput)) f4Parts.push(encodeAntigravityTestVi(5, cachedInput));
+    if (Number.isFinite(textOutput)) f4Parts.push(encodeAntigravityTestVi(9, textOutput));
+    if (Number.isFinite(reasoningOutput)) f4Parts.push(encodeAntigravityTestVi(10, reasoningOutput));
+    parts.push(encodeAntigravityTestLd(4, Buffer.concat(f4Parts)));
   }
   if (lastStepIndex != null) {
     const k = encodeAntigravityTestLd(1, "last_step_index");
@@ -12633,11 +13349,435 @@ test("extractAntigravityGenInfo extracts model, context tokens, and step index f
     lastStepIndex: 0,
   });
   const info = extractAntigravityGenInfo(proto);
-  assert.deepEqual(info, {
+  assert.equal(info.model, "gemini-3.8-flash");
+  assert.equal(info.contextTokens, 25000);
+  assert.equal(info.lastStepIndex, 0);
+});
+
+test("extractAntigravityGenInfo extracts usage metadata from protobuf payload", () => {
+  const proto = buildAntigravityTestProto({
     model: "gemini-3.8-flash",
-    contextTokens: 25000,
     lastStepIndex: 0,
+    uncachedInput: 4583,
+    cachedInput: 16319,
+    outputTokens: 151,
+    textOutput: 82,
+    reasoningOutput: 69,
   });
+  const info = extractAntigravityGenInfo(proto);
+  assert.equal(info.model, "gemini-3.8-flash");
+  assert.equal(info.lastStepIndex, 0);
+  assert.equal(info.uncachedInput, 4583);
+  assert.equal(info.cachedInput, 16319);
+  assert.equal(info.outputTokens, 151);
+  assert.equal(info.textOutput, 82);
+  assert.equal(info.reasoningOutput, 69);
+});
+
+test("extractAntigravityGenInfo handles absent textOutput and defaults to zero", () => {
+  const proto = buildAntigravityTestProto({
+    model: "gemini-3.8-flash",
+    lastStepIndex: 0,
+    uncachedInput: 1000,
+    cachedInput: 2000,
+    outputTokens: 300,
+    reasoningOutput: 100,
+  });
+  const info = extractAntigravityGenInfo(proto);
+  assert.equal(info.outputTokens, 300);
+  assert.equal(info.reasoningOutput, 100);
+  assert.equal(info.textOutput, 0);
+});
+
+test("extractAntigravityGenInfo rejects malformed protobuf varints", () => {
+  // A length-delimited root whose length varint never terminates must be
+  // ignored rather than allowing an unbounded read or unsafe numeric offset.
+  assert.equal(extractAntigravityGenInfo(Buffer.from([0x0a, 0x80, 0x80, 0x80])), null);
+});
+
+// 2^64 - 1 as Antigravity writes it at .1.9.2. encodeAntigravityTestVarint uses
+// 32-bit bitwise operators, so it cannot produce these bytes.
+const ANTIGRAVITY_UINT64_MAX_VARINT = Buffer.from([
+  0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01,
+]);
+
+function antigravityStepIndexField(stepIndex) {
+  return encodeAntigravityTestLd(
+    20,
+    Buffer.concat([
+      encodeAntigravityTestLd(1, "last_step_index"),
+      encodeAntigravityTestLd(2, String(stepIndex)),
+    ]),
+  );
+}
+
+function buildAntigravityUint64MaxProto() {
+  return encodeAntigravityTestLd(
+    1,
+    Buffer.concat([
+      encodeAntigravityTestLd(19, "gemini-3.8-flash"),
+      encodeAntigravityTestLd(
+        9,
+        Buffer.concat([
+          encodeAntigravityTestTag(2, 0),
+          ANTIGRAVITY_UINT64_MAX_VARINT,
+          encodeAntigravityTestLd(10, encodeAntigravityTestVi(1, 3200)),
+        ]),
+      ),
+      encodeAntigravityTestLd(
+        4,
+        Buffer.concat([
+          encodeAntigravityTestVi(2, 1000),
+          encodeAntigravityTestVi(3, 200),
+          encodeAntigravityTestVi(5, 2000),
+          encodeAntigravityTestVi(9, 150),
+          encodeAntigravityTestVi(10, 50),
+        ]),
+      ),
+      antigravityStepIndexField(0),
+    ]),
+  );
+}
+
+test("extractAntigravityGenInfo keeps a record whose ignored field holds a 64-bit value", () => {
+  // As on disk, the oversized value precedes the context tokens in field 9.
+  const f9 = encodeAntigravityTestLd(
+    9,
+    Buffer.concat([
+      encodeAntigravityTestTag(2, 0),
+      ANTIGRAVITY_UINT64_MAX_VARINT,
+      encodeAntigravityTestLd(10, encodeAntigravityTestVi(1, 25000)),
+    ]),
+  );
+  const f4 = encodeAntigravityTestLd(
+    4,
+    Buffer.concat([encodeAntigravityTestVi(2, 4583), encodeAntigravityTestVi(5, 16319)]),
+  );
+  const proto = encodeAntigravityTestLd(
+    1,
+    Buffer.concat([
+      encodeAntigravityTestLd(19, "gemini-3.8-flash"),
+      f9,
+      f4,
+      antigravityStepIndexField(7),
+    ]),
+  );
+
+  const info = extractAntigravityGenInfo(proto);
+
+  assert.ok(info, "a valid 64-bit value in an unread field must not discard the record");
+  assert.equal(info.model, "gemini-3.8-flash");
+  assert.equal(info.contextTokens, 25000);
+  assert.equal(info.uncachedInput, 4583);
+  assert.equal(info.cachedInput, 16319);
+  assert.equal(info.lastStepIndex, 7);
+});
+
+test("extractAntigravityGenInfo does not bill a 64-bit value that lands in a token field", () => {
+  const f4 = encodeAntigravityTestLd(
+    4,
+    Buffer.concat([
+      encodeAntigravityTestVi(1, 100),
+      encodeAntigravityTestTag(2, 0),
+      ANTIGRAVITY_UINT64_MAX_VARINT,
+      encodeAntigravityTestVi(5, 16319),
+    ]),
+  );
+  const proto = encodeAntigravityTestLd(
+    1,
+    Buffer.concat([
+      encodeAntigravityTestLd(19, "gemini-3.8-flash"),
+      f4,
+      antigravityStepIndexField(0),
+    ]),
+  );
+
+  const info = extractAntigravityGenInfo(proto);
+
+  assert.ok(info, "the readable sibling fields must survive");
+  assert.equal(info.uncachedInput, 100);
+  assert.equal(info.cachedInput, 16319);
+});
+
+test("extractAntigravityGenInfo rejects a varint wider than 64 bits", () => {
+  const tooWide = Buffer.from([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02]);
+  const proto = encodeAntigravityTestLd(
+    1,
+    Buffer.concat([
+      encodeAntigravityTestLd(19, "gemini-3.8-flash"),
+      encodeAntigravityTestLd(4, Buffer.concat([encodeAntigravityTestTag(2, 0), tooWide])),
+    ]),
+  );
+  assert.equal(extractAntigravityGenInfo(proto), null);
+});
+
+test("extractAntigravityGenInfo includes f4.1 system prompt prefix in uncachedInput", () => {
+  const proto = buildAntigravityTestProto({
+    model: "gemini-3.8-flash",
+    lastStepIndex: 0,
+    systemTokens: 1016,
+    uncachedInput: 2000,
+    cachedInput: 5000,
+    outputTokens: 200,
+  });
+  const info = extractAntigravityGenInfo(proto);
+  assert.equal(info.uncachedInput, 3016); // 1016 system + 2000 prompt
+  assert.equal(info.cachedInput, 5000);
+  assert.equal(info.outputTokens, 200);
+});
+
+test("parseAntigravityIncremental preserves exact totals while SQLite is unavailable", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tt-antigravity-db-unavailable-"));
+  try {
+    const { transcriptPath, dbPath, queuePath } = await setupAntigravitySqliteSession(tmp, {
+      protos: [
+        buildAntigravityTestProto({
+          model: "gemini-3.8-flash",
+          lastStepIndex: 0,
+          uncachedInput: 1000,
+          cachedInput: 2000,
+          outputTokens: 100,
+          textOutput: 100,
+        }),
+      ],
+      lines: antigravityPlannerLines([
+        {
+          userStep: 0,
+          userAt: "2026-04-05T14:00:00.000Z",
+          userContent: "hello",
+          plannerStep: 1,
+          plannerAt: "2026-04-05T14:01:00.000Z",
+          plannerContent: "response",
+          thinking: "thinking",
+        },
+      ]),
+    });
+    const cursors = { version: 1, files: {}, updatedAt: null };
+
+    await parseAntigravityIncremental({
+      sessionFiles: [transcriptPath],
+      cursors,
+      queuePath,
+    });
+    const before = await readJsonLines(queuePath);
+    const previousLine = cursors.files[transcriptPath].lastLine;
+
+    await fs.rm(dbPath);
+    const unavailable = await parseAntigravityIncremental({
+      sessionFiles: [transcriptPath],
+      cursors,
+      queuePath,
+    });
+
+    assert.equal(unavailable.eventsAggregated, 0);
+    assert.equal(unavailable.bucketsQueued, 0);
+    assert.deepEqual(await readJsonLines(queuePath), before);
+    assert.equal(cursors.files[transcriptPath].lastLine, previousLine);
+    assert.equal(cursors.files[transcriptPath].dbReadOk, false);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("parseAntigravityIncremental ignores SQLite -shm read-mark changes", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tt-antigravity-shm-"));
+  try {
+    const { transcriptPath, dbPath, queuePath } = await setupAntigravitySqliteSession(tmp, {
+      protos: [
+        buildAntigravityTestProto({
+          model: "gemini-3.8-flash",
+          lastStepIndex: 0,
+          uncachedInput: 1000,
+          outputTokens: 100,
+          textOutput: 100,
+        }),
+      ],
+      lines: antigravityPlannerLines([
+        {
+          userStep: 0,
+          userAt: "2026-04-05T14:00:00.000Z",
+          userContent: "hello",
+          plannerStep: 1,
+          plannerAt: "2026-04-05T14:01:00.000Z",
+          plannerContent: "response",
+          thinking: "thinking",
+        },
+      ]),
+    });
+    const cursors = { version: 1, files: {}, updatedAt: null };
+
+    await parseAntigravityIncremental({
+      sessionFiles: [transcriptPath],
+      cursors,
+      queuePath,
+    });
+
+    // Put the fixture into WAL mode. Opening it read-only creates/updates the
+    // shared-memory read marks even though gen_metadata is unchanged.
+    runSqliteWrite(dbPath, "PRAGMA journal_mode=WAL;");
+    await parseAntigravityIncremental({
+      sessionFiles: [transcriptPath],
+      cursors,
+      queuePath,
+    });
+
+    const shmPath = `${dbPath}-shm`;
+    const shm = await fs.stat(shmPath);
+    await fs.utimes(shmPath, new Date(shm.atimeMs), new Date(Date.now() + 5000));
+
+    const queueBeforeThird = await readJsonLines(queuePath);
+    const third = await parseAntigravityIncremental({
+      sessionFiles: [transcriptPath],
+      cursors,
+      queuePath,
+    });
+    assert.equal(third.eventsAggregated, 0);
+    assert.equal(third.bucketsQueued, 0);
+    assert.equal((await readJsonLines(queuePath)).length, queueBeforeThird.length);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("parseAntigravityIncremental records cached input tokens and reasoning tokens from SQLite gen_metadata", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tt-antigravity-cache-"));
+  try {
+    const { transcriptPath, queuePath } = await setupAntigravitySqliteSession(tmp, {
+      protos: [
+        buildAntigravityTestProto({
+          model: "gemini-3.8-flash",
+          lastStepIndex: 0,
+          uncachedInput: 18239,
+          cachedInput: 0,
+          outputTokens: 1366,
+          textOutput: 1286,
+          reasoningOutput: 80,
+        }),
+        buildAntigravityTestProto({
+          model: "gemini-3.8-flash",
+          lastStepIndex: 2,
+          uncachedInput: 4583,
+          cachedInput: 16319,
+          outputTokens: 151,
+          textOutput: 82,
+          reasoningOutput: 69,
+        }),
+      ],
+      lines: antigravityPlannerLines([
+        {
+          userStep: 0,
+          userAt: "2026-04-05T14:00:00.000Z",
+          userContent: "hello",
+          plannerStep: 1,
+          plannerAt: "2026-04-05T14:01:00.000Z",
+          plannerContent: "hi",
+          thinking: "think1",
+        },
+        {
+          userStep: 2,
+          userAt: "2026-04-05T14:02:00.000Z",
+          userContent: "next prompt",
+          plannerStep: 3,
+          plannerAt: "2026-04-05T14:03:00.000Z",
+          plannerContent: "done",
+          thinking: "think2",
+        },
+      ]),
+    });
+    const cursors = { version: 1, files: {}, updatedAt: null };
+
+    const result = await parseAntigravityIncremental({
+      sessionFiles: [transcriptPath],
+      cursors,
+      queuePath,
+    });
+    assert.equal(result.eventsAggregated, 2);
+
+    const queued = await readJsonLines(queuePath);
+    assert.equal(queued.length, 1);
+    assert.equal(queued[0].source, "antigravity");
+    assert.equal(queued[0].model, "gemini-3.8-flash");
+    assert.equal(queued[0].input_tokens, 18239 + 4583);
+    assert.equal(queued[0].cached_input_tokens, 16319);
+    assert.equal(queued[0].output_tokens, 1286 + 82);
+    assert.equal(queued[0].reasoning_output_tokens, 80 + 69);
+    assert.equal(queued[0].conversation_count, 2);
+    assert.equal(
+      queued[0].total_tokens,
+      queued[0].input_tokens +
+        queued[0].cached_input_tokens +
+        queued[0].output_tokens +
+        queued[0].reasoning_output_tokens,
+    );
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("parseAntigravityIncremental falls back to outputTokens minus reasoning when textOutput is absent and clamps to zero", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tt-antigravity-no-text-"));
+  try {
+    const { transcriptPath, queuePath } = await setupAntigravitySqliteSession(tmp, {
+      protos: [
+        buildAntigravityTestProto({
+          model: "gemini-3.8-flash",
+          lastStepIndex: 0,
+          uncachedInput: 1000,
+          cachedInput: 2000,
+          outputTokens: 300,
+          reasoningOutput: 100,
+        }),
+        buildAntigravityTestProto({
+          model: "gemini-3.8-flash",
+          lastStepIndex: 2,
+          uncachedInput: 500,
+          cachedInput: 2500,
+          outputTokens: 50,
+          reasoningOutput: 80,
+        }),
+      ],
+      lines: antigravityPlannerLines([
+        {
+          userStep: 0,
+          userAt: "2026-04-05T14:00:00.000Z",
+          userContent: "turn 1",
+          plannerStep: 1,
+          plannerAt: "2026-04-05T14:01:00.000Z",
+          plannerContent: "resp 1",
+          thinking: "think 1",
+        },
+        {
+          userStep: 2,
+          userAt: "2026-04-05T14:02:00.000Z",
+          userContent: "turn 2",
+          plannerStep: 3,
+          plannerAt: "2026-04-05T14:03:00.000Z",
+          plannerContent: "resp 2",
+          thinking: "think 2",
+        },
+      ]),
+    });
+    const cursors = { version: 1, files: {}, updatedAt: null };
+
+    const result = await parseAntigravityIncremental({
+      sessionFiles: [transcriptPath],
+      cursors,
+      queuePath,
+    });
+    assert.equal(result.eventsAggregated, 2);
+
+    const queued = await readJsonLines(queuePath);
+    assert.equal(queued.length, 1);
+    // Turn 1: output = 300 - 100 = 200, reasoning = 100
+    // Turn 2: output = max(0, 50 - 80) = 0, reasoning = 80
+    assert.equal(queued[0].output_tokens, 200);
+    assert.equal(queued[0].reasoning_output_tokens, 180);
+    assert.equal(queued[0].input_tokens, 1500);
+    assert.equal(queued[0].cached_input_tokens, 4500);
+    assert.equal(queued[0].total_tokens, 1500 + 4500 + 200 + 180);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
 });
 
 test("parseAntigravityIncremental uses SQLite context size without inferring cache hits", async () => {
@@ -12896,7 +14036,7 @@ test("parseAntigravityIncremental SQLite full scan matches incremental append", 
   }
 });
 
-test("parseAntigravityIncremental reconciles a legacy estimated cursor with SQLite context", async () => {
+test("parseAntigravityIncremental reconciles a legacy cursor with SQLite context after append", async () => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tt-antigravity-legacy-cursor-"));
   try {
     const firstLines = antigravityPlannerLines([
@@ -12974,9 +14114,11 @@ test("parseAntigravityIncremental reconciles a legacy estimated cursor with SQLi
     const sqliteRow = queued.filter((row) => row.model === "gemini-3.8-flash").at(-1);
     assert.equal(estimatedRow.input_tokens, estimatedInput);
     assert.equal(estimatedRow.cached_input_tokens, 0);
-    assert.equal(sqliteRow.input_tokens, 5000);
+    // SQLite changed while the transcript grew, so reconciliation rebuilds both
+    // historical planners rather than applying only the appended planner.
+    assert.equal(sqliteRow.input_tokens, 30000);
     assert.equal(sqliteRow.cached_input_tokens, 0);
-    assert.equal(sqliteRow.conversation_count, 1);
+    assert.equal(sqliteRow.conversation_count, 2);
     assert.equal(cursors.files[transcriptPath].usageSource, "sqlite");
   } finally {
     await fs.rm(tmp, { recursive: true, force: true });
@@ -13147,7 +14289,7 @@ test("parseAntigravityIncremental sparse sqlite full scan matches incremental ap
   }
 });
 
-test("parseAntigravityIncremental re-walk with sparse sqlite keeps prior planner output", async () => {
+test("parseAntigravityIncremental re-walk with sparse sqlite rebuilds historical context", async () => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tt-antigravity-sparse-rewalk-"));
   try {
     const planner1 = "hi";
@@ -13215,9 +14357,1598 @@ test("parseAntigravityIncremental re-walk with sparse sqlite keeps prior planner
       .at(-1);
     assert.equal(
       sqliteRow.input_tokens,
-      antigravityTestTokens(planner1) + antigravityTestTokens(user2),
+      25000 + antigravityTestTokens(planner1) + antigravityTestTokens(user2),
     );
     assert.equal(sqliteRow.cached_input_tokens, 0);
+    assert.equal(sqliteRow.conversation_count, 2);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("parseAntigravityIncremental migrates legacy v0.96.2 cursor on unchanged files and is idempotent on consecutive sync", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tt-antigravity-legacy-mig-"));
+  try {
+    const lines = antigravityPlannerLines([
+      {
+        userStep: 0,
+        userAt: "2026-04-05T14:00:00.000Z",
+        userContent: "hello",
+        plannerStep: 1,
+        plannerAt: "2026-04-05T14:01:00.000Z",
+        plannerContent: "response",
+        thinking: "reasoning",
+      },
+    ]);
+    const { transcriptPath, queuePath } = await setupAntigravitySqliteSession(tmp, {
+      protos: [
+        buildAntigravityTestProto({
+          model: "gemini-3.8-flash",
+          contextTokens: 1000,
+          lastStepIndex: 0,
+          uncachedInput: 1000,
+          cachedInput: 2000,
+          outputTokens: 200,
+          textOutput: 150,
+          reasoningOutput: 50,
+        }),
+      ],
+      lines,
+    });
+
+    const st = await fs.stat(transcriptPath);
+    const aggregateKey = bucketKey("antigravity", "gemini-3.8-flash", "2026-04-05T14:00:00.000Z");
+    const cursors = {
+      version: 1,
+      files: {
+        [transcriptPath]: {
+          inode: st.ino || 0,
+          size: st.size,
+          mtimeMs: st.mtimeMs,
+          lastLine: lines.length,
+          contextTokens: 1000,
+          previousContextTokens: 0,
+          currentModel: "gemini-3.8-flash",
+          lastPlannerModel: "gemini-3.8-flash",
+          usageSource: "sqlite",
+        },
+      },
+      hourly: {
+        version: 3,
+        buckets: {
+          [aggregateKey]: {
+            totals: {
+              input_tokens: 1000,
+              cached_input_tokens: 0,
+              cache_creation_input_tokens: 0,
+              output_tokens: 2,
+              reasoning_output_tokens: 3,
+              total_tokens: 1005,
+              billable_total_tokens: 1005,
+              total_cost_usd: 0,
+              conversation_count: 1,
+            },
+          },
+        },
+        updatedAt: new Date().toISOString(),
+      },
+      updatedAt: null,
+    };
+
+    // First sync on this head: "no retroactive claim" stamps v2 cursor while
+    // leaving historical aggregates untouched.
+    const first = await parseAntigravityIncremental({
+      sessionFiles: [transcriptPath],
+      cursors,
+      queuePath,
+    });
+    assert.equal(first.eventsAggregated, 0);
+    assert.equal(first.bucketsQueued, 0);
+    assert.equal(fssync.existsSync(queuePath), false);
+
+    assert.equal(
+      cursors.hourly.buckets[aggregateKey].totals.total_tokens,
+      1005,
+      "historical aggregate is left untouched",
+    );
+    assert.equal(cursors.files[transcriptPath].cursorVersion, ANTIGRAVITY_CURSOR_VERSION);
+    assert.equal(cursors.files[transcriptPath].extractorRevision, ANTIGRAVITY_EXTRACTOR_REVISION);
+    assert.deepEqual(cursors.files[transcriptPath].contributions, {});
+    assert.equal(cursors.files[transcriptPath].contributionsComplete, true);
+
+    // Second sync immediately: file and db are unchanged, cursor is now v2.
+    const second = await parseAntigravityIncremental({
+      sessionFiles: [transcriptPath],
+      cursors,
+      queuePath,
+    });
+    assert.equal(second.eventsAggregated, 0);
+    assert.equal(second.bucketsQueued, 0);
+    assert.equal(fssync.existsSync(queuePath), false);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("parseAntigravityIncremental migrates a legacy cursor with an appended transcript", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tt-antigravity-legacy-append-mig-"));
+  try {
+    const initialLines = antigravityPlannerLines([
+      {
+        userStep: 0,
+        userAt: "2026-04-05T14:00:00.000Z",
+        userContent: "hello",
+        plannerStep: 1,
+        plannerAt: "2026-04-05T14:01:00.000Z",
+        plannerContent: "response",
+        thinking: "reasoning",
+      },
+    ]);
+    const { transcriptPath, dbPath, queuePath } = await setupAntigravitySqliteSession(tmp, {
+      protos: [
+        buildAntigravityTestProto({
+          model: "gemini-3.8-flash",
+          contextTokens: 1000,
+          lastStepIndex: 0,
+          uncachedInput: 1000,
+          cachedInput: 2000,
+          outputTokens: 200,
+          textOutput: 150,
+          reasoningOutput: 50,
+        }),
+      ],
+      lines: initialLines,
+    });
+
+    const transcriptFile = await fs.open(transcriptPath, "r+");
+    const st = await transcriptFile.stat();
+    const aggregateKey = bucketKey("antigravity", "gemini-3.8-flash", "2026-04-05T14:00:00.000Z");
+    const cursors = {
+      version: 1,
+      files: {
+        [transcriptPath]: {
+          inode: st.ino || 0,
+          size: st.size,
+          mtimeMs: st.mtimeMs,
+          lastLine: initialLines.length,
+          contextTokens: 1000,
+          previousContextTokens: 0,
+          currentModel: "gemini-3.8-flash",
+          lastPlannerModel: "gemini-3.8-flash",
+          usageSource: "sqlite",
+        },
+      },
+      hourly: {
+        version: 3,
+        buckets: {
+          [aggregateKey]: {
+            totals: {
+              input_tokens: 1000,
+              cached_input_tokens: 0,
+              cache_creation_input_tokens: 0,
+              output_tokens: 2,
+              reasoning_output_tokens: 3,
+              total_tokens: 1005,
+              billable_total_tokens: 1005,
+              total_cost_usd: 0,
+              conversation_count: 1,
+            },
+          },
+        },
+        updatedAt: new Date().toISOString(),
+      },
+      updatedAt: null,
+    };
+
+    // Add a second turn to the SQLite database
+    const secondTurnProto = buildAntigravityTestProto({
+      model: "gemini-3.8-flash",
+      contextTokens: 3000,
+      lastStepIndex: 2,
+      uncachedInput: 500,
+      cachedInput: 1000,
+      outputTokens: 80,
+      textOutput: 60,
+      reasoningOutput: 20,
+    });
+    sqliteCli.execFileSync("sqlite3", [
+      dbPath,
+      `INSERT INTO gen_metadata (idx, data) VALUES (1, X'${secondTurnProto.toString("hex")}');`,
+    ]);
+
+    const appendedLines = [
+      ...initialLines,
+      {
+        type: "USER_INPUT",
+        step_index: 2,
+        created_at: "2026-04-05T14:02:00.000Z",
+        content: "next prompt",
+      },
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 3,
+        created_at: "2026-04-05T14:03:00.000Z",
+        content: "response 2",
+        thinking: "reasoning 2",
+      },
+    ];
+    try {
+      await transcriptFile.truncate(0);
+      await transcriptFile.writeFile(appendedLines.map((line) => JSON.stringify(line)).join("\n"), "utf8");
+    } finally {
+      await transcriptFile.close();
+    }
+
+    const first = await parseAntigravityIncremental({
+      sessionFiles: [transcriptPath],
+      cursors,
+      queuePath,
+    });
+    // Only the appended turn (step 3) is aggregated!
+    assert.equal(first.eventsAggregated, 1);
+    assert.equal(first.bucketsQueued, 1);
+
+    const queued = await readJsonLines(queuePath);
+    const latest = queued.at(-1);
+    assert.equal(latest.model, "gemini-3.8-flash");
+    // 1000 (old aggregate) + 500 (new turn) = 1500
+    assert.equal(latest.input_tokens, 1500);
+    // 0 (old aggregate) + 1000 (new turn) = 1000
+    assert.equal(latest.cached_input_tokens, 1000);
+    // 2 (old aggregate) + 60 (new turn) = 62
+    assert.equal(latest.output_tokens, 62);
+    // 3 (old aggregate) + 20 (new turn) = 23
+    assert.equal(latest.reasoning_output_tokens, 23);
+    // 1005 + (500 + 1000 + 60 + 20 = 1580) = 2585
+    assert.equal(latest.total_tokens, 2585);
+    assert.equal(cursors.files[transcriptPath].cursorVersion, ANTIGRAVITY_CURSOR_VERSION);
+    assert.equal(cursors.files[transcriptPath].extractorRevision, ANTIGRAVITY_EXTRACTOR_REVISION);
+    assert.equal(cursors.files[transcriptPath].lastLine, appendedLines.length);
+
+    const second = await parseAntigravityIncremental({
+      sessionFiles: [transcriptPath],
+      cursors,
+      queuePath,
+    });
+    assert.equal(second.eventsAggregated, 0);
+    assert.equal(second.bucketsQueued, 0);
+    assert.equal((await readJsonLines(queuePath)).length, queued.length);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("parseAntigravityIncremental preserves legacy baseline without double-counting when SQLite changes after cutover", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tt-antigravity-baseline-recon-"));
+  try {
+    const initialLines = antigravityPlannerLines([
+      {
+        userStep: 0,
+        userAt: "2026-04-05T14:00:00.000Z",
+        userContent: "hello",
+        plannerStep: 1,
+        plannerAt: "2026-04-05T14:01:00.000Z",
+        plannerContent: "response",
+        thinking: "reasoning",
+      },
+    ]);
+    const { transcriptPath, dbPath, queuePath } = await setupAntigravitySqliteSession(tmp, {
+      protos: [
+        buildAntigravityTestProto({
+          model: "gemini-3.8-flash",
+          contextTokens: 1000,
+          lastStepIndex: 0,
+          uncachedInput: 1000,
+          cachedInput: 2000,
+          outputTokens: 200,
+          textOutput: 150,
+          reasoningOutput: 50,
+        }),
+      ],
+      lines: initialLines,
+    });
+
+    const st = await fs.stat(transcriptPath);
+    const aggregateKey = bucketKey("antigravity", "gemini-3.8-flash", "2026-04-05T14:00:00.000Z");
+    const baselineTotals = {
+      input_tokens: 1000,
+      cached_input_tokens: 0,
+      cache_creation_input_tokens: 0,
+      output_tokens: 2,
+      reasoning_output_tokens: 3,
+      total_tokens: 1005,
+      billable_total_tokens: 1005,
+      total_cost_usd: 0,
+      conversation_count: 1,
+    };
+    const cursors = {
+      version: 1,
+      files: {
+        [transcriptPath]: {
+          inode: st.ino || 0,
+          size: st.size,
+          mtimeMs: st.mtimeMs,
+          lastLine: initialLines.length,
+          contextTokens: 1000,
+          previousContextTokens: 0,
+          currentModel: "gemini-3.8-flash",
+          lastPlannerModel: "gemini-3.8-flash",
+          usageSource: "sqlite",
+        },
+      },
+      hourly: {
+        version: 3,
+        buckets: {
+          [aggregateKey]: {
+            totals: structuredClone(baselineTotals),
+          },
+        },
+        updatedAt: new Date().toISOString(),
+      },
+      updatedAt: null,
+    };
+
+    // First sync: cut over from legacy
+    const cutover = await parseAntigravityIncremental({
+      sessionFiles: [transcriptPath],
+      cursors,
+      queuePath,
+    });
+    assert.equal(cutover.eventsAggregated, 0);
+    assert.equal(cutover.bucketsQueued, 0);
+    assert.equal(cursors.files[transcriptPath].cursorVersion, ANTIGRAVITY_CURSOR_VERSION);
+    assert.equal(cursors.files[transcriptPath].baselineLine, initialLines.length);
+
+    // Now update SQLite metadata, forcing needsReconcile on the cutover cursor
+    const updatedProto = buildAntigravityTestProto({
+      model: "gemini-3.8-flash",
+      contextTokens: 1200,
+      lastStepIndex: 0,
+      uncachedInput: 1000,
+      cachedInput: 2500,
+      outputTokens: 200,
+      textOutput: 150,
+      reasoningOutput: 50,
+    });
+    sqliteCli.execFileSync("sqlite3", [
+      dbPath,
+      `UPDATE gen_metadata SET data = X'${updatedProto.toString("hex")}' WHERE idx = 0;`,
+    ]);
+    const futureDate = new Date(Date.now() + 5000);
+    await fs.utimes(dbPath, futureDate, futureDate);
+
+    // Second sync: reconciliation must NOT double count Turn 1
+    const reconcileSync = await parseAntigravityIncremental({
+      sessionFiles: [transcriptPath],
+      cursors,
+      queuePath,
+    });
+    assert.equal(reconcileSync.eventsAggregated, 0);
+    assert.equal(reconcileSync.bucketsQueued, 0);
+    assert.deepEqual(
+      cursors.hourly.buckets[aggregateKey].totals,
+      baselineTotals,
+      "baseline aggregate must not double-count historical turns when SQLite reconciles",
+    );
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("parseAntigravityIncremental does not commit state when queue append fails", async (t) => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tt-antigravity-queue-failure-"));
+  try {
+    const { transcriptPath, queuePath } = await setupAntigravitySqliteSession(tmp, {
+      protos: [],
+      lines: antigravityPlannerLines([
+        {
+          userStep: 0,
+          userAt: "2026-04-05T14:00:00.000Z",
+          userContent: "hello",
+          plannerStep: 1,
+          plannerAt: "2026-04-05T14:01:00.000Z",
+          plannerContent: "response",
+          thinking: "reasoning",
+        },
+      ]),
+    });
+    const cursors = {
+      version: 1,
+      files: {},
+      hourly: { version: 3, buckets: {}, groupQueued: {} },
+      updatedAt: null,
+    };
+    const before = structuredClone(cursors);
+    mockMethod(t, fs, "appendFile", async () => {
+      throw new Error("simulated queue disk failure");
+    });
+
+    await assert.rejects(
+      parseAntigravityIncremental({ sessionFiles: [transcriptPath], cursors, queuePath }),
+      /simulated queue disk failure/,
+    );
+    assert.deepEqual(cursors, before);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("parseAntigravityIncremental processes appended legacy session when another legacy session is deleted", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tt-antigravity-legacy-missing-"));
+  try {
+    const firstLines = antigravityPlannerLines([
+      {
+        userStep: 0,
+        userAt: "2026-04-05T14:00:00.000Z",
+        userContent: "first",
+        plannerStep: 1,
+        plannerAt: "2026-04-05T14:01:00.000Z",
+        plannerContent: "response",
+        thinking: "reasoning",
+      },
+    ]);
+    const secondLines = antigravityPlannerLines([
+      {
+        userStep: 0,
+        userAt: "2026-04-05T14:02:00.000Z",
+        userContent: "second",
+        plannerStep: 1,
+        plannerAt: "2026-04-05T14:03:00.000Z",
+        plannerContent: "reply",
+        thinking: "think",
+      },
+    ]);
+    const first = await setupAntigravitySqliteSession(tmp, {
+      convId: "conv-a",
+      protos: [
+        buildAntigravityTestProto({
+          model: "gemini-3.8-flash",
+          contextTokens: 1000,
+          lastStepIndex: 0,
+          uncachedInput: 1000,
+          cachedInput: 2000,
+          outputTokens: 200,
+          textOutput: 150,
+          reasoningOutput: 50,
+        }),
+      ],
+      lines: firstLines,
+    });
+    const second = await setupAntigravitySqliteSession(tmp, {
+      convId: "conv-b",
+      protos: [
+        buildAntigravityTestProto({
+          model: "gemini-3.8-flash",
+          contextTokens: 500,
+          lastStepIndex: 0,
+          uncachedInput: 500,
+          cachedInput: 1000,
+          outputTokens: 40,
+          textOutput: 30,
+          reasoningOutput: 10,
+        }),
+      ],
+      lines: secondLines,
+    });
+
+    const oldInput = 1000 + 500;
+    const oldOutput =
+      antigravityTestTokens("response") + antigravityTestTokens("reply");
+    const oldReasoning =
+      antigravityTestTokens("reasoning") + antigravityTestTokens("think");
+    const oldTotal = oldInput + oldOutput + oldReasoning;
+    const aggregateKey = bucketKey(
+      "antigravity",
+      "gemini-3.8-flash",
+      "2026-04-05T14:00:00.000Z",
+    );
+    const firstFile = await fs.open(first.transcriptPath, "r+");
+    const firstStat = await firstFile.stat();
+    const secondStat = await fs.stat(second.transcriptPath);
+    const legacyFile = (st, lines, contextTokens) => ({
+      inode: st.ino || 0,
+      size: st.size,
+      mtimeMs: st.mtimeMs,
+      lastLine: lines.length,
+      contextTokens,
+      previousContextTokens: 0,
+      currentModel: "gemini-3.8-flash",
+      lastPlannerModel: "gemini-3.8-flash",
+      usageSource: "sqlite",
+    });
+    const cursors = {
+      version: 1,
+      files: {
+        [first.transcriptPath]: legacyFile(firstStat, firstLines, 1000),
+        [second.transcriptPath]: legacyFile(secondStat, secondLines, 500),
+      },
+      hourly: {
+        version: 3,
+        buckets: {
+          [aggregateKey]: {
+            totals: {
+              input_tokens: oldInput,
+              cached_input_tokens: 0,
+              cache_creation_input_tokens: 0,
+              output_tokens: oldOutput,
+              reasoning_output_tokens: oldReasoning,
+              total_tokens: oldTotal,
+              billable_total_tokens: oldTotal,
+              total_cost_usd: 0,
+              conversation_count: 2,
+            },
+          },
+        },
+        updatedAt: new Date().toISOString(),
+      },
+      updatedAt: null,
+    };
+
+    // A historical transcript is deleted from disk.
+    await fs.rm(second.transcriptPath);
+
+    // Live session has a new turn appended with second turn metadata
+    const secondTurnProto = buildAntigravityTestProto({
+      model: "gemini-3.8-flash",
+      contextTokens: 1500,
+      lastStepIndex: 2,
+      uncachedInput: 200,
+      cachedInput: 300,
+      outputTokens: 40,
+      textOutput: 30,
+      reasoningOutput: 10,
+    });
+    sqliteCli.execFileSync("sqlite3", [
+      first.dbPath,
+      `INSERT INTO gen_metadata (idx, data) VALUES (1, X'${secondTurnProto.toString("hex")}');`,
+    ]);
+
+    const appendedFirstLines = [
+      ...firstLines,
+      ...antigravityPlannerLines([
+        {
+          userStep: 2,
+          userAt: "2026-04-05T14:04:00.000Z",
+          userContent: "later",
+          plannerStep: 3,
+          plannerAt: "2026-04-05T14:05:00.000Z",
+          plannerContent: "later reply",
+          thinking: "later thought",
+        },
+      ]),
+    ];
+    try {
+      await firstFile.truncate(0);
+      await firstFile.writeFile(
+        appendedFirstLines.map((line) => JSON.stringify(line)).join("\n"),
+        "utf8",
+      );
+    } finally {
+      await firstFile.close();
+    }
+
+    // Deleting the second file must NOT freeze or defer the first file!
+    const result = await parseAntigravityIncremental({
+      sessionFiles: [first.transcriptPath],
+      cursors,
+      queuePath: first.queuePath,
+    });
+    assert.equal(result.eventsAggregated, 1, "new turn on live session must be aggregated");
+    assert.equal(result.bucketsQueued, 1);
+    assert.ok(fssync.existsSync(first.queuePath));
+
+    const queued = await readJsonLines(first.queuePath);
+    const latest = queued.at(-1);
+    // 1500 (old aggregate) + 200 (new turn) = 1700
+    assert.equal(latest.input_tokens, oldInput + 200);
+    // 0 (old aggregate) + 300 (new turn) = 300
+    assert.equal(latest.cached_input_tokens, 300);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("parseAntigravityIncremental does not drift legacy aggregate on partial discovery", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tt-antigravity-legacy-partial-"));
+  try {
+    const lines = antigravityPlannerLines([
+      {
+        userStep: 0,
+        userAt: "2026-04-05T14:00:00.000Z",
+        userContent: "first",
+        plannerStep: 1,
+        plannerAt: "2026-04-05T14:01:00.000Z",
+        plannerContent: "response",
+        thinking: "reasoning",
+      },
+    ]);
+    const first = await setupAntigravitySqliteSession(tmp, {
+      convId: "conv-a",
+      protos: [
+        buildAntigravityTestProto({
+          model: "gemini-3.8-flash",
+          lastStepIndex: 0,
+          uncachedInput: 1000,
+          cachedInput: 2000,
+          outputTokens: 200,
+          textOutput: 150,
+          reasoningOutput: 50,
+        }),
+      ],
+      lines,
+    });
+    const st = await fs.stat(first.transcriptPath);
+    const aggregateKey = bucketKey("antigravity", "gemini-3.8-flash", "2026-04-05T14:00:00.000Z");
+    const baselineTotals = {
+      input_tokens: 1500,
+      cached_input_tokens: 0,
+      cache_creation_input_tokens: 0,
+      output_tokens: 4,
+      reasoning_output_tokens: 5,
+      total_tokens: 1509,
+      billable_total_tokens: 1509,
+      total_cost_usd: 0,
+      conversation_count: 1,
+    };
+    const cursors = {
+      version: 1,
+      files: {
+        [first.transcriptPath]: {
+          inode: st.ino || 0,
+          size: st.size,
+          mtimeMs: st.mtimeMs,
+          lastLine: lines.length,
+          contextTokens: 1000,
+          previousContextTokens: 0,
+          currentModel: "gemini-3.8-flash",
+          lastPlannerModel: "gemini-3.8-flash",
+          usageSource: "sqlite",
+        },
+      },
+      hourly: {
+        version: 3,
+        buckets: {
+          [aggregateKey]: {
+            totals: structuredClone(baselineTotals),
+          },
+        },
+        updatedAt: new Date().toISOString(),
+      },
+      updatedAt: null,
+    };
+
+    // When inventory is incomplete (e.g. one brain directory is unreadable),
+    // legacy files must NOT run character-estimate reconstruction or drift totals.
+    const result = await parseAntigravityIncremental({
+      sessionFiles: [first.transcriptPath],
+      cursors,
+      queuePath: first.queuePath,
+      inventoryComplete: false,
+    });
+    assert.equal(result.eventsAggregated, 0);
+    assert.equal(result.bucketsQueued, 0);
+    assert.deepEqual(
+      cursors.hourly.buckets[aggregateKey].totals,
+      baselineTotals,
+      "baseline aggregate must have 0% drift under partial discovery",
+    );
+    assert.equal(cursors.files[first.transcriptPath].cursorVersion, ANTIGRAVITY_CURSOR_VERSION);
+
+    // Second sync with complete inventory is an idempotent no-op
+    const secondSync = await parseAntigravityIncremental({
+      sessionFiles: [first.transcriptPath],
+      cursors,
+      queuePath: first.queuePath,
+      inventoryComplete: true,
+    });
+    assert.equal(secondSync.eventsAggregated, 0);
+    assert.equal(secondSync.bucketsQueued, 0);
+    assert.deepEqual(cursors.hourly.buckets[aggregateKey].totals, baselineTotals);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("parseAntigravityIncremental keeps contextTokens on the same scale when turn lacks usage metadata", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tt-antigravity-scale-mismatch-"));
+  try {
+    const lines = antigravityPlannerLines([
+      {
+        userStep: 0,
+        userAt: "2026-04-05T14:00:00.000Z",
+        userContent: "turn 1",
+        plannerStep: 1,
+        plannerAt: "2026-04-05T14:01:00.000Z",
+        plannerContent: "reply 1",
+        thinking: "think 1",
+      },
+      {
+        userStep: 2,
+        userAt: "2026-04-05T14:02:00.000Z",
+        userContent: "turn 2",
+        plannerStep: 3,
+        plannerAt: "2026-04-05T14:03:00.000Z",
+        plannerContent: "reply 2",
+        thinking: "think 2",
+      },
+    ]);
+    const protoTurn1 = buildAntigravityTestProto({
+      model: "gemini-3.8-flash",
+      contextTokens: 25000,
+      lastStepIndex: 0,
+      uncachedInput: 1000,
+      cachedInput: 2000,
+      outputTokens: 200,
+      textOutput: 150,
+      reasoningOutput: 50,
+    });
+    const protoTurn2 = buildAntigravityTestProto({
+      model: "gemini-3.8-flash",
+      contextTokens: 26000,
+      lastStepIndex: 2,
+    });
+    const { transcriptPath, queuePath } = await setupAntigravitySqliteSession(tmp, {
+      protos: [protoTurn1, protoTurn2],
+      lines,
+    });
+    const cursors = { version: 1, files: {}, updatedAt: null };
+    await parseAntigravityIncremental({
+      sessionFiles: [transcriptPath],
+      cursors,
+      queuePath,
+    });
+
+    const queued = await readJsonLines(queuePath);
+    const row = queued.at(-1);
+    // Turn 1 uncachedInput = 1000.
+    // Turn 2 fallback inputDelta = 26000 - 25000 = 1000 (NOT 26000 - 3000 = 23000!).
+    // Total input should be 2000, NOT 24000!
+    assert.equal(row.input_tokens, 2000, "Turn 2 input delta must use the dbContextTokens scale");
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("parseAntigravityIncremental rebuilds when an incomplete ledger meets a SQLite update", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tt-antigravity-incomplete-ledger-"));
+  try {
+    const lines = antigravityPlannerLines([
+      {
+        userStep: 0,
+        userAt: "2026-04-05T14:00:00.000Z",
+        userContent: "hello",
+        plannerStep: 1,
+        plannerAt: "2026-04-05T14:01:00.000Z",
+        plannerContent: "response",
+        thinking: "reasoning",
+      },
+    ]);
+    const { transcriptPath, dbPath, queuePath } = await setupAntigravitySqliteSession(tmp, {
+      protos: [
+        buildAntigravityTestProto({
+          model: "gemini-3.8-flash",
+          lastStepIndex: 0,
+          uncachedInput: 1000,
+          cachedInput: 2000,
+          outputTokens: 200,
+          textOutput: 150,
+          reasoningOutput: 50,
+        }),
+      ],
+      lines,
+    });
+    const cursors = { version: 1, files: {}, updatedAt: null };
+
+    await parseAntigravityIncremental({
+      sessionFiles: [transcriptPath],
+      cursors,
+      queuePath,
+    });
+    cursors.files[transcriptPath].contributionsComplete = false;
+
+    const updatedProto = buildAntigravityTestProto({
+      model: "gemini-3.8-flash",
+      lastStepIndex: 0,
+      uncachedInput: 1000,
+      cachedInput: 4000,
+      outputTokens: 200,
+      textOutput: 150,
+      reasoningOutput: 50,
+    });
+    sqliteCli.execFileSync("sqlite3", [
+      dbPath,
+      `UPDATE gen_metadata SET data = X'${updatedProto.toString("hex")}' WHERE idx = 0;`,
+    ]);
+    const futureDate = new Date(Date.now() + 2000);
+    await fs.utimes(dbPath, futureDate, futureDate);
+
+    const second = await parseAntigravityIncremental({
+      sessionFiles: [transcriptPath],
+      cursors,
+      queuePath,
+    });
+    assert.equal(second.eventsAggregated, 0);
+    assert.equal(second.bucketsQueued, 1);
+    const queued = await readJsonLines(queuePath);
+    assert.equal(queued.at(-1).cached_input_tokens, 4000);
+    assert.equal(queued.at(-1).total_tokens, 5200);
+
+    const third = await parseAntigravityIncremental({
+      sessionFiles: [transcriptPath],
+      cursors,
+      queuePath,
+    });
+    assert.equal(third.eventsAggregated, 0);
+    assert.equal(third.bucketsQueued, 0);
+    assert.equal((await readJsonLines(queuePath)).length, queued.length);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("parseAntigravityIncremental defers incomplete-ledger rebuilds for partial discovery", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tt-antigravity-partial-discovery-"));
+  try {
+    const lines = antigravityPlannerLines([
+      {
+        userStep: 0,
+        userAt: "2026-04-05T14:00:00.000Z",
+        userContent: "hello",
+        plannerStep: 1,
+        plannerAt: "2026-04-05T14:01:00.000Z",
+        plannerContent: "response",
+        thinking: "reasoning",
+      },
+    ]);
+    const first = await setupAntigravitySqliteSession(tmp, {
+      convId: "conv-partial-a",
+      protos: [
+        buildAntigravityTestProto({
+          model: "gemini-3.8-flash",
+          lastStepIndex: 0,
+          uncachedInput: 1000,
+          cachedInput: 2000,
+          outputTokens: 200,
+          textOutput: 150,
+          reasoningOutput: 50,
+        }),
+      ],
+      lines,
+    });
+    const second = await setupAntigravitySqliteSession(tmp, {
+      convId: "conv-partial-b",
+      protos: [
+        buildAntigravityTestProto({
+          model: "gemini-3.8-flash",
+          lastStepIndex: 0,
+          uncachedInput: 500,
+          cachedInput: 300,
+          outputTokens: 40,
+          textOutput: 30,
+          reasoningOutput: 10,
+        }),
+      ],
+      lines,
+    });
+    const cursors = { version: 1, files: {}, updatedAt: null };
+
+    await parseAntigravityIncremental({
+      sessionFiles: [first.transcriptPath, second.transcriptPath],
+      cursors,
+      queuePath: first.queuePath,
+    });
+    const queueBefore = await readJsonLines(first.queuePath);
+    assert.equal(queueBefore.at(-1).cached_input_tokens, 2300);
+    cursors.files[first.transcriptPath].contributionsComplete = false;
+
+    const updatedProto = buildAntigravityTestProto({
+      model: "gemini-3.8-flash",
+      lastStepIndex: 0,
+      uncachedInput: 1000,
+      cachedInput: 4000,
+      outputTokens: 200,
+      textOutput: 150,
+      reasoningOutput: 50,
+    });
+    sqliteCli.execFileSync("sqlite3", [
+      first.dbPath,
+      `UPDATE gen_metadata SET data = X'${updatedProto.toString("hex")}' WHERE idx = 0;`,
+    ]);
+    const futureDate = new Date(Date.now() + 2000);
+    await fs.utimes(first.dbPath, futureDate, futureDate);
+
+    // An incomplete inventory must not trigger a source-wide reset: the second
+    // session is omitted from this scan and its exact usage must remain intact.
+    const deferred = await parseAntigravityIncremental({
+      sessionFiles: [first.transcriptPath],
+      cursors,
+      queuePath: first.queuePath,
+      inventoryComplete: false,
+    });
+    assert.equal(deferred.eventsAggregated, 0);
+    assert.equal(deferred.bucketsQueued, 0);
+    assert.ok(cursors.files[second.transcriptPath]);
+    assert.equal((await readJsonLines(first.queuePath)).length, queueBefore.length);
+    assert.equal(
+      cursors.hourly.buckets[Object.keys(cursors.hourly.buckets)[0]].totals.cached_input_tokens,
+      2300,
+    );
+
+    // Once the caller supplies a complete inventory, the deferred correction
+    // can safely rebuild and reconcile both sessions.
+    const repaired = await parseAntigravityIncremental({
+      sessionFiles: [first.transcriptPath, second.transcriptPath],
+      cursors,
+      queuePath: first.queuePath,
+      inventoryComplete: true,
+    });
+    assert.equal(repaired.eventsAggregated, 0);
+    assert.equal(repaired.bucketsQueued, 1);
+    const latest = (await readJsonLines(first.queuePath)).at(-1);
+    assert.equal(latest.cached_input_tokens, 4300);
+    assert.ok(cursors.files[second.transcriptPath]);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("parseAntigravityIncremental reconciles delayed SQLite metadata updates and is idempotent on consecutive sync", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tt-antigravity-delayed-sqlite-"));
+  try {
+    const lines = antigravityPlannerLines([
+      {
+        userStep: 0,
+        userAt: "2026-04-05T14:00:00.000Z",
+        userContent: "hello",
+        plannerStep: 1,
+        plannerAt: "2026-04-05T14:01:00.000Z",
+        plannerContent: "response",
+        thinking: "reasoning",
+      },
+    ]);
+    const { transcriptPath, dbPath, queuePath } = await setupAntigravitySqliteSession(tmp, {
+      protos: [
+        buildAntigravityTestProto({
+          model: "gemini-3.8-flash",
+          lastStepIndex: 0,
+          uncachedInput: 1000,
+          cachedInput: 2000,
+          outputTokens: 200,
+          textOutput: 150,
+          reasoningOutput: 50,
+        }),
+      ],
+      lines,
+    });
+
+    const cursors = { version: 1, files: {}, updatedAt: null };
+
+    // Fresh sync on this head with 2,000 cached tokens
+    const first = await parseAntigravityIncremental({
+      sessionFiles: [transcriptPath],
+      cursors,
+      queuePath,
+    });
+    assert.equal(first.eventsAggregated, 1);
+    assert.equal(first.bucketsQueued, 1);
+
+    const firstQueued = await readJsonLines(queuePath);
+    assert.equal(firstQueued.length, 1);
+    assert.equal(firstQueued[0].cached_input_tokens, 2000);
+    assert.equal(firstQueued[0].total_tokens, 3200);
+
+    // Now simulate delayed SQLite update:
+    // Update ONLY gen_metadata (cached input increases from 2,000 to 4,000).
+    // The transcript.jsonl file is completely UNTOUCHED!
+    const updatedProto = buildAntigravityTestProto({
+      model: "gemini-3.8-flash",
+      lastStepIndex: 0,
+      uncachedInput: 1000,
+      cachedInput: 4000,
+      outputTokens: 200,
+      textOutput: 150,
+      reasoningOutput: 50,
+    });
+    sqliteCli.execFileSync("sqlite3", [
+      dbPath,
+      `UPDATE gen_metadata SET data = X'${updatedProto.toString("hex")}' WHERE idx = 0;`,
+    ]);
+    // Ensure db mtime is distinctly newer
+    const futureDate = new Date(Date.now() + 2000);
+    await fs.utimes(dbPath, futureDate, futureDate);
+
+    // Next sync: should detect SQLite update even though transcript.jsonl didn't change,
+    // retract previous contribution, and apply 4,000 cached tokens (not 6,000!).
+    const second = await parseAntigravityIncremental({
+      sessionFiles: [transcriptPath],
+      cursors,
+      queuePath,
+    });
+    assert.equal(second.eventsAggregated, 0);
+    assert.equal(second.bucketsQueued, 1);
+
+    const secondQueued = await readJsonLines(queuePath);
+    assert.equal(secondQueued.length, 2);
+    const updatedRow = secondQueued.at(-1);
+    assert.equal(updatedRow.model, "gemini-3.8-flash");
+    assert.equal(updatedRow.input_tokens, 1000);
+    assert.equal(updatedRow.cached_input_tokens, 4000);
+    assert.equal(updatedRow.total_tokens, 5200);
+
+    // Third sync immediately: should be idempotent no-op!
+    const third = await parseAntigravityIncremental({
+      sessionFiles: [transcriptPath],
+      cursors,
+      queuePath,
+    });
+    assert.equal(third.eventsAggregated, 0);
+    assert.equal(third.bucketsQueued, 0);
+    assert.equal((await readJsonLines(queuePath)).length, 2);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("parseAntigravityIncremental corrects a session synced before the extractor fix, exactly once", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tt-antigravity-extractor-revision-"));
+  try {
+    const { transcriptPath, dbPath, queuePath } = await setupAntigravitySqliteSession(tmp, {
+      protos: [],
+      lines: antigravityPlannerLines([
+        {
+          userStep: 0,
+          userAt: "2026-04-05T14:00:00.000Z",
+          userContent: "hello",
+          plannerStep: 1,
+          plannerAt: "2026-04-05T14:01:00.000Z",
+          plannerContent: "response",
+          thinking: "reasoning",
+        },
+      ]),
+    });
+    const totals = (row) => ({
+      input: row.input_tokens,
+      cached: row.cached_input_tokens,
+      output: row.output_tokens,
+      total: row.total_tokens,
+    });
+
+    // The old decoder dropped every row, which reads the same as an empty table,
+    // so a pre-fix sync billed the text estimate.
+    const cursors = { version: 1, files: {}, updatedAt: null };
+    await parseAntigravityIncremental({ sessionFiles: [transcriptPath], cursors, queuePath });
+    const estimated = (await readJsonLines(queuePath)).at(-1);
+    assert.equal(estimated.cached_input_tokens, 0);
+
+    sqliteCli.execFileSync("sqlite3", [
+      dbPath,
+      `INSERT INTO gen_metadata (idx, data) VALUES (0, X'${buildAntigravityUint64MaxProto().toString("hex")}');`,
+    ]);
+
+    const referenceCursors = { version: 1, files: {}, updatedAt: null };
+    const referenceQueuePath = path.join(tmp, "queue-reference.jsonl");
+    await parseAntigravityIncremental({
+      sessionFiles: [transcriptPath],
+      cursors: referenceCursors,
+      queuePath: referenceQueuePath,
+    });
+    const correct = (await readJsonLines(referenceQueuePath)).at(-1);
+    assert.equal(correct.cached_input_tokens, 2000);
+
+    // Adopt the current database identity so the missing extractor revision is
+    // the only reason left to reparse.
+    const stale = cursors.files[transcriptPath];
+    for (const [key, value] of Object.entries(referenceCursors.files[transcriptPath])) {
+      if (key.startsWith("db") && key !== "dbReadOk") stale[key] = value;
+    }
+    delete stale.extractorRevision;
+
+    const upgraded = await parseAntigravityIncremental({
+      sessionFiles: [transcriptPath],
+      cursors,
+      queuePath,
+    });
+    // Two buckets: antigravity-unknown is zeroed and gemini-3.8-flash is applied.
+    assert.equal(upgraded.bucketsQueued, 2);
+    const latest = new Map();
+    for (const row of await readJsonLines(queuePath)) latest.set(row.model, row);
+    assert.equal(latest.get("antigravity-unknown").total_tokens, 0, "the estimate is retracted");
+    assert.deepEqual(
+      totals(latest.get("gemini-3.8-flash")),
+      totals(correct),
+      "the real usage is applied once, not on top of the estimate",
+    );
+
+    const rows = (await readJsonLines(queuePath)).length;
+    const again = await parseAntigravityIncremental({
+      sessionFiles: [transcriptPath],
+      cursors,
+      queuePath,
+    });
+    assert.equal(again.bucketsQueued, 0, "the correction runs once");
+    assert.equal((await readJsonLines(queuePath)).length, rows);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("parseAntigravityIncremental rebuilds a capped ledger synced before the extractor fix", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tt-antigravity-extractor-capped-"));
+  try {
+    const { transcriptPath, queuePath } = await setupAntigravitySqliteSession(tmp, {
+      protos: [buildAntigravityUint64MaxProto()],
+      lines: antigravityPlannerLines([
+        {
+          userStep: 0,
+          userAt: "2026-04-05T14:00:00.000Z",
+          userContent: "hello",
+          plannerStep: 1,
+          plannerAt: "2026-04-05T14:01:00.000Z",
+          plannerContent: "response",
+          thinking: "reasoning",
+        },
+      ]),
+    });
+    const cursors = { version: 1, files: {}, updatedAt: null };
+    await parseAntigravityIncremental({ sessionFiles: [transcriptPath], cursors, queuePath });
+
+    // A pre-fix cursor whose ledger hit ANTIGRAVITY_MAX_CONTRIBUTIONS: 13:00 is
+    // still aggregated but no longer tracked for this file.
+    cursors.files[transcriptPath].contributionsComplete = false;
+    delete cursors.files[transcriptPath].extractorRevision;
+    const stale = bucketKey("antigravity", "gemini-3.8-flash", "2026-04-05T13:00:00.000Z");
+    cursors.hourly.buckets[stale] = {
+      totals: {
+        input_tokens: 90,
+        cached_input_tokens: 0,
+        cache_creation_input_tokens: 0,
+        output_tokens: 10,
+        reasoning_output_tokens: 0,
+        total_tokens: 100,
+        billable_total_tokens: 100,
+        total_cost_usd: 0,
+        conversation_count: 1,
+      },
+      queuedKey: null,
+    };
+
+    await parseAntigravityIncremental({ sessionFiles: [transcriptPath], cursors, queuePath });
+
+    assert.equal(cursors.hourly.buckets[stale]?.totals?.total_tokens ?? 0, 0, "the untracked bucket is cleared");
+    const latest = new Map();
+    for (const row of await readJsonLines(queuePath)) latest.set(`${row.model}|${row.hour_start}`, row);
+    assert.equal(latest.get("gemini-3.8-flash|2026-04-05T14:00:00.000Z").total_tokens, 3200);
+
+    const rows = (await readJsonLines(queuePath)).length;
+    const again = await parseAntigravityIncremental({
+      sessionFiles: [transcriptPath],
+      cursors,
+      queuePath,
+    });
+    assert.equal(again.bucketsQueued, 0, "the rebuild runs once");
+    assert.equal((await readJsonLines(queuePath)).length, rows);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("parseAntigravityIncremental rebuilds capped ledgers when project attribution changes", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tt-antigravity-project-cap-"));
+  try {
+    await fs.mkdir(path.join(tmp, ".git"), { recursive: true });
+    const gitConfigPath = path.join(tmp, ".git", "config");
+    await fs.writeFile(
+      gitConfigPath,
+      `[remote "origin"]\n\turl = https://github.com/acme/alpha.git\n`,
+      "utf8",
+    );
+    const { transcriptPath, queuePath } = await setupAntigravitySqliteSession(tmp, {
+      protos: [
+        buildAntigravityTestProto({
+          model: "gemini-3.8-flash",
+          lastStepIndex: 0,
+          uncachedInput: 1000,
+          cachedInput: 2000,
+          outputTokens: 200,
+          textOutput: 150,
+          reasoningOutput: 50,
+        }),
+      ],
+      lines: antigravityPlannerLines([
+        {
+          userStep: 0,
+          userAt: "2026-04-05T14:00:00.000Z",
+          userContent: "hello",
+          plannerStep: 1,
+          plannerAt: "2026-04-05T14:01:00.000Z",
+          plannerContent: "response",
+          thinking: "reasoning",
+        },
+      ]),
+    });
+    const projectQueuePath = path.join(tmp, "project-queue.jsonl");
+    const publicRepoResolver = async ({ projectRef }) => ({
+      status: "public_verified",
+      projectRef,
+      projectKey: projectRef?.endsWith("/beta") ? "acme/beta" : "acme/alpha",
+    });
+    const cursors = { version: 1, files: {}, updatedAt: null };
+
+    await parseAntigravityIncremental({
+      sessionFiles: [transcriptPath],
+      cursors,
+      queuePath,
+      projectQueuePath,
+      publicRepoResolver,
+    });
+
+    // Simulate a ledger capped before this historical bucket was retained.
+    // A project reassignment must rebuild the source rather than subtracting
+    // only the retained contribution and leaving this stale bucket behind.
+    cursors.files[transcriptPath].contributionsComplete = false;
+    const staleTotals = {
+      input_tokens: 90,
+      cached_input_tokens: 0,
+      cache_creation_input_tokens: 0,
+      output_tokens: 10,
+      reasoning_output_tokens: 0,
+      total_tokens: 100,
+      billable_total_tokens: 100,
+      total_cost_usd: 0,
+      conversation_count: 1,
+    };
+    cursors.hourly.buckets[
+      bucketKey("antigravity", "gemini-3.8-flash", "2026-04-05T13:00:00.000Z")
+    ] = { totals: { ...staleTotals }, queuedKey: null };
+    cursors.projectHourly.buckets[
+      "acme/alpha|antigravity|2026-04-05T13:00:00.000Z"
+    ] = {
+      totals: { ...staleTotals },
+      queuedKey: null,
+      project_key: "acme/alpha",
+      project_ref: "https://github.com/acme/alpha",
+      source: "antigravity",
+      hour_start: "2026-04-05T13:00:00.000Z",
+    };
+
+    await fs.writeFile(
+      gitConfigPath,
+      `[remote "origin"]\n\turl = https://github.com/acme/beta.git\n`,
+      "utf8",
+    );
+    await fs.utimes(gitConfigPath, new Date(Date.now() + 2000), new Date(Date.now() + 2000));
+
+    await parseAntigravityIncremental({
+      sessionFiles: [transcriptPath],
+      cursors,
+      queuePath,
+      projectQueuePath,
+      publicRepoResolver,
+    });
+
+    const latest = (rows, keyFields) => {
+      const map = new Map();
+      for (const row of rows) map.set(keyFields.map((field) => row[field]).join("|"), row);
+      return map;
+    };
+    const globalRows = latest(await readJsonLines(queuePath), ["source", "model", "hour_start"]);
+    const projectRows = latest(await readJsonLines(projectQueuePath), [
+      "project_key",
+      "source",
+      "hour_start",
+    ]);
+    assert.equal(globalRows.get("antigravity|gemini-3.8-flash|2026-04-05T13:00:00.000Z").total_tokens, 0);
+    assert.equal(projectRows.get("acme/alpha|antigravity|2026-04-05T13:00:00.000Z").total_tokens, 0);
+    assert.equal(projectRows.get("acme/beta|antigravity|2026-04-05T14:00:00.000Z").total_tokens, 3200);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("parseAntigravityIncremental reconciles project queue totals on SQLite metadata updates", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tt-antigravity-project-recon-"));
+  try {
+    await fs.mkdir(path.join(tmp, ".git"), { recursive: true });
+    await fs.writeFile(
+      path.join(tmp, ".git", "config"),
+      `[remote "origin"]\n\turl = https://github.com/acme/alpha.git\n`,
+      "utf8",
+    );
+    const lines = antigravityPlannerLines([
+      {
+        userStep: 0,
+        userAt: "2026-04-05T14:00:00.000Z",
+        userContent: "hello",
+        plannerStep: 1,
+        plannerAt: "2026-04-05T14:01:00.000Z",
+        plannerContent: "response",
+        thinking: "reasoning",
+      },
+    ]);
+    const { transcriptPath, dbPath, queuePath } = await setupAntigravitySqliteSession(tmp, {
+      protos: [
+        buildAntigravityTestProto({
+          model: "gemini-3.8-flash",
+          lastStepIndex: 0,
+          uncachedInput: 1000,
+          cachedInput: 2000,
+          outputTokens: 200,
+          textOutput: 150,
+          reasoningOutput: 50,
+        }),
+      ],
+      lines,
+    });
+
+    const projectQueuePath = path.join(tmp, "project-queue.jsonl");
+    const cursors = { version: 1, files: {}, updatedAt: null };
+
+    await parseAntigravityIncremental({
+      sessionFiles: [transcriptPath],
+      cursors,
+      queuePath,
+      projectQueuePath,
+    });
+
+    const projectQueued1 = await readJsonLines(projectQueuePath);
+    assert.equal(projectQueued1.length, 1);
+    assert.equal(projectQueued1[0].cached_input_tokens, 2000);
+
+    // Update SQLite
+    const updatedProto = buildAntigravityTestProto({
+      model: "gemini-3.8-flash",
+      lastStepIndex: 0,
+      uncachedInput: 1000,
+      cachedInput: 4000,
+      outputTokens: 200,
+      textOutput: 150,
+      reasoningOutput: 50,
+    });
+    sqliteCli.execFileSync("sqlite3", [
+      dbPath,
+      `UPDATE gen_metadata SET data = X'${updatedProto.toString("hex")}' WHERE idx = 0;`,
+    ]);
+    const futureDate = new Date(Date.now() + 2000);
+    await fs.utimes(dbPath, futureDate, futureDate);
+
+    await parseAntigravityIncremental({
+      sessionFiles: [transcriptPath],
+      cursors,
+      queuePath,
+      projectQueuePath,
+    });
+
+    const projectQueued2 = await readJsonLines(projectQueuePath);
+    assert.equal(projectQueued2.length, 2);
+    assert.equal(projectQueued2.at(-1).cached_input_tokens, 4000);
+    assert.equal(projectQueued2.at(-1).total_tokens, 5200);
+
+    // Consecutive sync
+    const third = await parseAntigravityIncremental({
+      sessionFiles: [transcriptPath],
+      cursors,
+      queuePath,
+      projectQueuePath,
+    });
+    assert.equal(third.eventsAggregated, 0);
+    assert.equal(third.bucketsQueued, 0);
+    assert.equal(third.projectBucketsQueued, 0);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("parseAntigravityIncremental reconciles SQLite correction with transcript append and project totals", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tt-antigravity-sqlite-append-project-"));
+  try {
+    await fs.mkdir(path.join(tmp, ".git"), { recursive: true });
+    await fs.writeFile(
+      path.join(tmp, ".git", "config"),
+      `[remote "origin"]\n\turl = https://github.com/acme/alpha.git\n`,
+      "utf8",
+    );
+
+    const turns = [
+      {
+        userStep: 0,
+        userAt: "2026-04-05T14:00:00.000Z",
+        userContent: "hello",
+        plannerStep: 1,
+        plannerAt: "2026-04-05T14:01:00.000Z",
+        plannerContent: "response",
+        thinking: "reasoning",
+      },
+      {
+        userStep: 2,
+        userAt: "2026-04-05T14:02:00.000Z",
+        userContent: "next prompt",
+        plannerStep: 3,
+        plannerAt: "2026-04-05T14:03:00.000Z",
+        plannerContent: "done",
+        thinking: "think2",
+      },
+    ];
+    const firstLines = antigravityPlannerLines([turns[0]]);
+    const allLines = antigravityPlannerLines(turns);
+    const { transcriptPath, dbPath, queuePath } = await setupAntigravitySqliteSession(tmp, {
+      protos: [
+        buildAntigravityTestProto({
+          model: "gemini-3.8-flash",
+          lastStepIndex: 0,
+          uncachedInput: 1000,
+          cachedInput: 2000,
+          outputTokens: 200,
+          textOutput: 150,
+          reasoningOutput: 50,
+        }),
+      ],
+      lines: firstLines,
+    });
+    const projectQueuePath = path.join(tmp, "project-queue.jsonl");
+    const cursors = { version: 1, files: {}, updatedAt: null };
+
+    const first = await parseAntigravityIncremental({
+      sessionFiles: [transcriptPath],
+      cursors,
+      queuePath,
+      projectQueuePath,
+    });
+    assert.equal(first.eventsAggregated, 1);
+    assert.equal((await readJsonLines(projectQueuePath)).at(-1).cached_input_tokens, 2000);
+
+    // Correct the already-counted planner and append a new planner before the
+    // next sync. Both changes must trigger a full reconciliation.
+    const updatedProto = buildAntigravityTestProto({
+      model: "gemini-3.8-flash",
+      lastStepIndex: 0,
+      uncachedInput: 1000,
+      cachedInput: 4000,
+      outputTokens: 200,
+      textOutput: 150,
+      reasoningOutput: 50,
+    });
+    const secondProto = buildAntigravityTestProto({
+      model: "gemini-3.8-flash",
+      lastStepIndex: 2,
+      uncachedInput: 1200,
+      cachedInput: 3000,
+      outputTokens: 180,
+      textOutput: 130,
+      reasoningOutput: 50,
+    });
+    sqliteCli.execFileSync("sqlite3", [
+      dbPath,
+      `UPDATE gen_metadata SET data = X'${updatedProto.toString("hex")}' WHERE idx = 0;`,
+    ]);
+    sqliteCli.execFileSync("sqlite3", [
+      dbPath,
+      `INSERT INTO gen_metadata (idx, data) VALUES (1, X'${secondProto.toString("hex")}');`,
+    ]);
+    const futureDate = new Date(Date.now() + 2000);
+    await fs.utimes(dbPath, futureDate, futureDate);
+    await fs.writeFile(
+      transcriptPath,
+      allLines.map((line) => JSON.stringify(line)).join("\n"),
+    );
+
+    const second = await parseAntigravityIncremental({
+      sessionFiles: [transcriptPath],
+      cursors,
+      queuePath,
+      projectQueuePath,
+    });
+    assert.equal(second.eventsAggregated, 1);
+    assert.equal(second.bucketsQueued, 1);
+    assert.equal(second.projectBucketsQueued, 1);
+
+    const queued = await readJsonLines(queuePath);
+    const latest = queued.at(-1);
+    assert.equal(latest.input_tokens, 2200);
+    assert.equal(latest.cached_input_tokens, 7000);
+    assert.equal(latest.output_tokens, 280);
+    assert.equal(latest.reasoning_output_tokens, 100);
+    assert.equal(latest.total_tokens, 9580);
+    assert.equal(latest.conversation_count, 2);
+
+    const projectQueued = await readJsonLines(projectQueuePath);
+    const latestProject = projectQueued.at(-1);
+    assert.equal(latestProject.project_ref, "https://github.com/acme/alpha");
+    assert.equal(latestProject.input_tokens, 2200);
+    assert.equal(latestProject.cached_input_tokens, 7000);
+    assert.equal(latestProject.total_tokens, 9580);
+    assert.equal(latestProject.conversation_count, 2);
+
+    const third = await parseAntigravityIncremental({
+      sessionFiles: [transcriptPath],
+      cursors,
+      queuePath,
+      projectQueuePath,
+    });
+    assert.equal(third.eventsAggregated, 0);
+    assert.equal(third.bucketsQueued, 0);
+    assert.equal(third.projectBucketsQueued, 0);
+    assert.equal((await readJsonLines(queuePath)).length, queued.length);
+    assert.equal((await readJsonLines(projectQueuePath)).length, projectQueued.length);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("parseAntigravityIncremental multi-turn reconciliation does not overcount eventsAggregated", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tt-antigravity-watermark-"));
+  try {
+    const turns = [
+      { userStep: 0, userAt: "2026-04-05T14:00:00.000Z", userContent: "q1", plannerStep: 1, plannerAt: "2026-04-05T14:01:00.000Z", plannerContent: "a1", thinking: "t1" },
+      { userStep: 2, userAt: "2026-04-05T14:02:00.000Z", userContent: "q2", plannerStep: 3, plannerAt: "2026-04-05T14:03:00.000Z", plannerContent: "a2", thinking: "t2" },
+      { userStep: 4, userAt: "2026-04-05T14:04:00.000Z", userContent: "q3", plannerStep: 5, plannerAt: "2026-04-05T14:05:00.000Z", plannerContent: "a3", thinking: "t3" },
+    ];
+    const lines = antigravityPlannerLines(turns);
+    const { transcriptPath, dbPath, queuePath } = await setupAntigravitySqliteSession(tmp, {
+      protos: [
+        buildAntigravityTestProto({ model: "gemini-3.8-flash", lastStepIndex: 0, uncachedInput: 100, cachedInput: 50, outputTokens: 20, textOutput: 15, reasoningOutput: 5 }),
+        buildAntigravityTestProto({ model: "gemini-3.8-flash", lastStepIndex: 2, uncachedInput: 120, cachedInput: 60, outputTokens: 25, textOutput: 20, reasoningOutput: 5 }),
+        buildAntigravityTestProto({ model: "gemini-3.8-flash", lastStepIndex: 4, uncachedInput: 150, cachedInput: 80, outputTokens: 30, textOutput: 25, reasoningOutput: 5 }),
+      ],
+      lines,
+    });
+    const cursors = { version: 1, files: {}, updatedAt: null };
+
+    // Fresh sync: all 3 turns count as events
+    const first = await parseAntigravityIncremental({ sessionFiles: [transcriptPath], cursors, queuePath });
+    assert.equal(first.eventsAggregated, 3);
+    assert.equal(first.bucketsQueued, 1);
+
+    // Update SQLite for turn 3 (delayed cached tokens 80 -> 200) without touching transcript.jsonl
+    const updatedProto = buildAntigravityTestProto({
+      model: "gemini-3.8-flash",
+      lastStepIndex: 4,
+      uncachedInput: 150,
+      cachedInput: 200,
+      outputTokens: 30,
+      textOutput: 25,
+      reasoningOutput: 5,
+    });
+    sqliteCli.execFileSync("sqlite3", [
+      dbPath,
+      `UPDATE gen_metadata SET data = X'${updatedProto.toString("hex")}' WHERE idx = 2;`,
+    ]);
+    const futureDate = new Date(Date.now() + 2000);
+    await fs.utimes(dbPath, futureDate, futureDate);
+
+    // Reconcile unchanged transcript: eventsAggregated must be 0 (NOT 3 historical turns!)
+    const second = await parseAntigravityIncremental({ sessionFiles: [transcriptPath], cursors, queuePath });
+    assert.equal(second.eventsAggregated, 0);
+    assert.equal(second.bucketsQueued, 1);
+
+    // Now append turn 4 to the transcript
+    const turn4 = [
+      { userStep: 6, userAt: "2026-04-05T14:06:00.000Z", userContent: "q4", plannerStep: 7, plannerAt: "2026-04-05T14:07:00.000Z", plannerContent: "a4", thinking: "t4" },
+    ];
+    const turn4Proto = buildAntigravityTestProto({
+      model: "gemini-3.8-flash",
+      lastStepIndex: 6,
+      uncachedInput: 180,
+      cachedInput: 250,
+      outputTokens: 35,
+      textOutput: 30,
+      reasoningOutput: 5,
+    });
+    sqliteCli.execFileSync("sqlite3", [
+      dbPath,
+      `INSERT INTO gen_metadata (idx, data) VALUES (3, X'${turn4Proto.toString("hex")}');`,
+    ]);
+    const allLines = antigravityPlannerLines([...turns, ...turn4]);
+    await fs.writeFile(transcriptPath, allLines.map((l) => JSON.stringify(l)).join("\n"));
+
+    // Sync with append: exactly 1 new event counted
+    const third = await parseAntigravityIncremental({ sessionFiles: [transcriptPath], cursors, queuePath });
+    assert.equal(third.eventsAggregated, 1);
+    assert.equal(third.bucketsQueued, 1);
+
+    // Unchanged sync after append: must be idempotent no-op
+    const fourth = await parseAntigravityIncremental({ sessionFiles: [transcriptPath], cursors, queuePath });
+    assert.equal(fourth.eventsAggregated, 0);
+    assert.equal(fourth.bucketsQueued, 0);
   } finally {
     await fs.rm(tmp, { recursive: true, force: true });
   }

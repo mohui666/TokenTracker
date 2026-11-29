@@ -11,8 +11,8 @@
  *   - usage mapping (disjoint input/cache_read/cache_write/reasoning/output)
  *   - model from `assistant/message.data.message.source.model` with a
  *     `request/header` fallback
- *   - per-file `seq` watermark dedup: a second run adds nothing; an appended
- *     event adds only the delta
+ *   - inherited seed and global message-ID dedup, with seq/line watermarks
+ *   - versioned historical repairs with verified prefixes and atomic queue writes
  *
  * No real harness install is required: fixtures are written under a tempdir
  * and passed directly to the parser.
@@ -30,6 +30,8 @@ const {
   resolveDshHome,
   resolveDshHomes,
   resolveDshSessionFiles,
+  isDshSessionLogName,
+  parseDshVersion,
   readDshSessionText,
   normalizeDshModelName,
   dshUsageToTotals,
@@ -65,7 +67,9 @@ function requestHeaderLine(seq, model = "deepseek-v4-pro") {
   });
 }
 
-function assistantLine(seq, usage, { model, time = T0 } = {}) {
+let fixtureMessageId = 0;
+
+function assistantLine(seq, usage, { model, time = T0, id = `fixture-${++fixtureMessageId}` } = {}) {
   const source = model
     ? { kind: "model", provider: "deepseek-official", model }
     : undefined;
@@ -76,7 +80,7 @@ function assistantLine(seq, usage, { model, time = T0 } = {}) {
     data: {
       turn: 1,
       step: 1,
-      message: { role: "assistant", content: [], source, id: `m-${seq}` },
+      message: { role: "assistant", content: [], source, ...(id == null ? {} : { id }) },
       usage,
     },
   });
@@ -229,6 +233,13 @@ test("extractDshSessionUsage parses header, model source, header fallback, water
   const tail = extractDshSessionUsage(text, 1);
   assert.equal(tail.deltas.length, 1);
   assert.equal(tail.deltas[0].totals.total_tokens, 25);
+
+  const malformed = assistantLine(4, { inputTokens: 20, outputTokens: 5 })
+    .replace('"outputTokens":5', '"outputTokens":');
+  const malformedParsed = extractDshSessionUsage(`${headerLine()}\n${malformed}`, -1);
+  assert.equal(malformedParsed.complete, false);
+  assert.equal(malformedParsed.maxSeq, -1, "malformed records must not advance the watermark");
+  assert.equal(malformedParsed.deltas.length, 0);
 });
 
 test("extractDshSessionUsage never materializes assistant content", () => {
@@ -420,6 +431,577 @@ test("parseDshIncremental writes queue rows, dedups on rerun, and adds appended 
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test("parseDshIncremental does not acknowledge an incomplete trailing event", async () => {
+  const { dir, logPath } = await makeTree({
+    compression: "none",
+    lines: [
+      headerLine("sess-partial"),
+      requestHeaderLine(0),
+      assistantLine(1, { inputTokens: 100, outputTokens: 20 }),
+    ],
+  });
+  const queuePath = path.join(dir, "queue.jsonl");
+  const cursors = {};
+  const completeEvent = assistantLine(2, { inputTokens: 100, outputTokens: 20 });
+
+  try {
+    await parseDshIncremental({ sessionFiles: [logPath], cursors, queuePath });
+    fs.appendFileSync(logPath, completeEvent.slice(0, -2));
+
+    const partial = await parseDshIncremental({ sessionFiles: [logPath], cursors, queuePath });
+    assert.equal(partial.eventsAggregated, 0);
+    assert.equal(cursors.dsh.files[logPath].lastSeq, 1);
+
+    fs.appendFileSync(logPath, `${completeEvent.slice(-2)}\n`);
+    const completed = await parseDshIncremental({ sessionFiles: [logPath], cursors, queuePath });
+    assert.equal(completed.eventsAggregated, 1);
+    let rows = fs.readFileSync(queuePath, "utf8").trim().split("\n").map(JSON.parse);
+    assert.equal(rows.at(-1).total_tokens, 240);
+
+    const repeat = await parseDshIncremental({ sessionFiles: [logPath], cursors, queuePath });
+    assert.equal(repeat.eventsAggregated, 0);
+    rows = fs.readFileSync(queuePath, "utf8").trim().split("\n").map(JSON.parse);
+    assert.equal(rows.at(-1).total_tokens, 240);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+for (const compressed of [false, true]) {
+  for (const prefixCount of [0, 1]) {
+    test(`parseDshIncremental retries a repaired interior v3 record (compressed=${compressed}, prefix=${prefixCount})`, async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-interior-repair-"));
+      const queuePath = path.join(dir, "queue.jsonl");
+      const logPath = path.join(dir, compressed ? "session.v3.jsonl.zstd" : "session.v3.jsonl");
+      const header = JSON.stringify({ type: "session/start", id: "interior-repair" });
+      const event = (seq) => JSON.stringify({
+        type: "message/assistant", seq, time: T0,
+        data: { model: "deepseek-v4-pro", usage: { inputTokens: 100, outputTokens: 20 } },
+      });
+      const write = async (lines) => {
+        const bytes = Buffer.from([...lines, ""].join("\n"));
+        fs.writeFileSync(logPath, compressed ? await zstdCompress(bytes) : bytes);
+      };
+      let cursors = {};
+      const sync = async () => {
+        cursors = JSON.parse(JSON.stringify(cursors));
+        return parseDshIncremental({ sessionFiles: [logPath], cursors, queuePath });
+      };
+      const total = () => Object.values(cursors.hourly.buckets)
+        .reduce((sum, bucket) => sum + bucket.totals.total_tokens, 0);
+      const prefix = prefixCount ? [event(0)] : [];
+      try {
+        await write([header, ...prefix, event(1).slice(0, -1), event(2)]);
+        await sync();
+        assert.equal(total(), prefixCount * 120);
+        assert.equal(cursors.dsh.files[logPath].lastSeq, prefixCount ? 0 : -1);
+        await sync();
+        assert.equal(total(), prefixCount * 120, "unchanged damaged log must not recount the prefix");
+        await write([header, ...prefix, event(1), event(2), event(3)]);
+        await sync();
+        assert.equal(total(), (prefixCount + 3) * 120, "repair plus append must recover every event exactly once");
+        const queue = fs.readFileSync(queuePath, "utf8");
+        await sync();
+        await sync();
+        assert.equal(total(), (prefixCount + 3) * 120);
+        assert.equal(fs.readFileSync(queuePath, "utf8"), queue, "serialized retries must not append duplicate buckets");
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  }
+}
+
+test("parseDshIncremental does not commit cursor state when queue append fails", async () => {
+  const { dir, logPath } = await makeTree({
+    compression: "none",
+    lines: [
+      headerLine("sess-queue-failure"),
+      requestHeaderLine(0),
+      assistantLine(1, { inputTokens: 100, outputTokens: 20 }),
+    ],
+  });
+  const queuePath = path.join(dir, "queue-as-directory");
+  const cursors = {};
+  fs.mkdirSync(queuePath);
+
+  try {
+    await assert.rejects(
+      parseDshIncremental({ sessionFiles: [logPath], cursors, queuePath }),
+      /EISDIR|directory/i,
+    );
+    assert.equal(cursors.hourly, undefined);
+    assert.equal(cursors.dsh.files, undefined);
+    assert.equal(cursors.dsh.sessions, undefined);
+
+    fs.rmSync(queuePath, { recursive: true, force: true });
+    const recovered = await parseDshIncremental({ sessionFiles: [logPath], cursors, queuePath });
+    assert.equal(recovered.eventsAggregated, 1);
+    const rows = fs.readFileSync(queuePath, "utf8").trim().split("\n").map(JSON.parse);
+    assert.equal(rows.at(-1).total_tokens, 120);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("parseDshIncremental reconciles legacy prefixes when a stale artifact gained an append", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-legacy-prefix-"));
+  const root = path.join(dir, ".dsh", "sessions", "--proj--");
+  const firstDir = path.join(root, "sess-first");
+  const secondDir = path.join(root, "sess-second");
+  fs.mkdirSync(firstDir, { recursive: true });
+  fs.mkdirSync(secondDir, { recursive: true });
+  const firstPath = await writeSessionLog(firstDir, "session.jsonl", [
+    headerLine("sess-first"),
+    requestHeaderLine(0),
+    assistantLine(1, { inputTokens: 100, outputTokens: 20 }, { id: "legacy-prefix-first" }),
+  ]);
+  const secondPath = await writeSessionLog(secondDir, "session.jsonl", [
+    headerLine("sess-second"),
+    requestHeaderLine(0),
+    assistantLine(1, { inputTokens: 100, outputTokens: 20 }),
+  ]);
+  const firstV3Path = path.join(firstDir, "session.v3.jsonl");
+  const queuePath = path.join(dir, "queue.jsonl");
+  const cursors = {};
+
+  try {
+    await parseDshIncremental({
+      sessionFiles: [firstPath, secondPath],
+      cursors,
+      queuePath,
+    });
+    // Reproduce the pre-ledger cursor written by the original PR.
+    delete cursors.dsh.sessions;
+    delete cursors.dsh.files[firstPath].contributions;
+    delete cursors.dsh.files[secondPath].contributions;
+
+    const appended = assistantLine(2, { inputTokens: 100, outputTokens: 20 });
+    fs.appendFileSync(firstPath, `${appended}\n`);
+    await writeSessionLog(firstDir, "session.v3.jsonl", [
+      headerLine("sess-first"),
+      requestHeaderLine(0),
+      assistantLine(1, { inputTokens: 100, outputTokens: 20 }, { id: "legacy-prefix-first" }),
+      appended,
+    ]);
+
+    const migrated = await parseDshIncremental({
+      sessionFiles: [firstV3Path, secondPath],
+      cursors,
+      queuePath,
+    });
+    assert.equal(migrated.deferredMigrations, 0);
+    assert.equal(migrated.eventsAggregated, 2);
+    let rows = fs.readFileSync(queuePath, "utf8").trim().split("\n").map(JSON.parse);
+    assert.equal(rows.at(-1).total_tokens, 360, "unseen append must not be subtracted from the bucket");
+
+    const repeat = await parseDshIncremental({
+      sessionFiles: [firstV3Path, secondPath],
+      cursors,
+      queuePath,
+    });
+    assert.equal(repeat.eventsAggregated, 0);
+    rows = fs.readFileSync(queuePath, "utf8").trim().split("\n").map(JSON.parse);
+    assert.equal(rows.at(-1).total_tokens, 360);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("parseDshIncremental defers incomplete replacements and recovers later", async () => {
+  const { dir, sessionDir, logPath } = await makeTree({
+    compression: "none",
+    lines: [
+      headerLine("sess-replace"),
+      requestHeaderLine(0),
+      assistantLine(1, { inputTokens: 100, outputTokens: 20 }, { id: "replacement-original" }),
+    ],
+  });
+  const replacementPath = path.join(sessionDir, "session.v3.jsonl");
+  const queuePath = path.join(dir, "queue.jsonl");
+  const cursors = {};
+
+  try {
+    await parseDshIncremental({ sessionFiles: [logPath], cursors, queuePath });
+    fs.writeFileSync(replacementPath, `${headerLine("sess-replace")}\n`);
+
+    const deferred = await parseDshIncremental({
+      sessionFiles: [replacementPath],
+      cursors,
+      queuePath,
+    });
+    assert.equal(deferred.deferredMigrations, 1);
+    assert.equal(cursors.dsh.files[logPath] != null, true);
+    let rows = fs.readFileSync(queuePath, "utf8").trim().split("\n").map(JSON.parse);
+    assert.equal(rows.at(-1).total_tokens, 120);
+
+    await writeSessionLog(sessionDir, "session.v3.jsonl", [
+      headerLine("sess-replace"),
+      requestHeaderLine(0),
+      assistantLine(1, { inputTokens: 100, outputTokens: 20 }, { id: "replacement-original" }),
+    ]);
+    const recovered = await parseDshIncremental({
+      sessionFiles: [replacementPath],
+      cursors,
+      queuePath,
+    });
+    assert.equal(recovered.deferredMigrations, 0);
+    assert.equal(recovered.eventsAggregated, 1);
+    rows = fs.readFileSync(queuePath, "utf8").trim().split("\n").map(JSON.parse);
+    assert.equal(rows.at(-1).total_tokens, 120);
+
+    const repeat = await parseDshIncremental({
+      sessionFiles: [replacementPath],
+      cursors,
+      queuePath,
+    });
+    assert.equal(repeat.eventsAggregated, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("parseDshIncremental keeps legacy migration cursors through a discovery gap", async () => {
+  const { dir, sessionDir, logPath } = await makeTree({
+    compression: "none",
+    lines: [
+      headerLine("sess-gap"),
+      requestHeaderLine(0),
+      assistantLine(1, { inputTokens: 100, outputTokens: 20 }),
+    ],
+  });
+  const replacementPath = path.join(sessionDir, "session.v3.jsonl");
+  const queuePath = path.join(dir, "queue.jsonl");
+  const cursors = {};
+
+  try {
+    await parseDshIncremental({ sessionFiles: [logPath], cursors, queuePath });
+    delete cursors.dsh.sessions;
+    delete cursors.dsh.files[logPath].contributions;
+    fs.renameSync(logPath, replacementPath);
+    fs.unlinkSync(replacementPath);
+
+    await parseDshIncremental({ sessionFiles: [], cursors, queuePath });
+    assert.ok(cursors.dsh.files[logPath], "legacy identity must survive discovery gaps");
+    cursors.dsh.files[logPath].missingSince = Date.now() - 30 * 24 * 60 * 60 * 1000;
+    await parseDshIncremental({ sessionFiles: [], cursors, queuePath });
+    assert.ok(cursors.dsh.files[logPath], "elapsed time cannot make previously counted history safe to replay");
+
+    await writeSessionLog(sessionDir, "session.v3.jsonl", [
+      headerLine("sess-gap"),
+      requestHeaderLine(0),
+      assistantLine(1, { inputTokens: 100, outputTokens: 20 }),
+    ]);
+    const deferred = await parseDshIncremental({
+      sessionFiles: [replacementPath],
+      cursors,
+      queuePath,
+    });
+    assert.equal(deferred.deferredMigrations, 1);
+    const rows = fs.readFileSync(queuePath, "utf8").trim().split("\n").map(JSON.parse);
+    assert.equal(rows.at(-1).total_tokens, 120, "unknown legacy baseline must not double-count");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("parseDshIncremental retains legacy identity when a replacement is temporarily missing", async () => {
+  const { dir, sessionDir, logPath } = await makeTree({
+    compression: "none",
+    lines: [
+      headerLine("sess-missing-replacement"),
+      requestHeaderLine(0),
+      assistantLine(1, { inputTokens: 100, outputTokens: 20 }),
+    ],
+  });
+  const replacementPath = path.join(sessionDir, "session.v3.jsonl");
+  const queuePath = path.join(dir, "queue.jsonl");
+  const cursors = {};
+
+  try {
+    await parseDshIncremental({ sessionFiles: [logPath], cursors, queuePath });
+    delete cursors.dsh.sessions;
+    delete cursors.dsh.files[logPath].contributions;
+    fs.renameSync(logPath, replacementPath);
+    fs.unlinkSync(replacementPath);
+
+    const missing = await parseDshIncremental({
+      sessionFiles: [replacementPath],
+      cursors,
+      queuePath,
+    });
+    assert.equal(missing.deferredMigrations, 1);
+    assert.ok(cursors.dsh.files[logPath]);
+    let rows = fs.readFileSync(queuePath, "utf8").trim().split("\n").map(JSON.parse);
+    assert.equal(rows.at(-1).total_tokens, 120);
+
+    await parseDshIncremental({ sessionFiles: [], cursors, queuePath });
+    assert.ok(cursors.dsh.files[logPath], "discovery gap must not discard the legacy identity");
+
+    await writeSessionLog(sessionDir, "session.v3.jsonl", [
+      headerLine("sess-missing-replacement"),
+      requestHeaderLine(0),
+      assistantLine(1, { inputTokens: 100, outputTokens: 20 }),
+    ]);
+    const stillDeferred = await parseDshIncremental({
+      sessionFiles: [replacementPath],
+      cursors,
+      queuePath,
+    });
+    assert.equal(stillDeferred.deferredMigrations, 1);
+    rows = fs.readFileSync(queuePath, "utf8").trim().split("\n").map(JSON.parse);
+    assert.equal(rows.at(-1).total_tokens, 120);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("parseDshIncremental reconciles legacy/v3 and plain/zstd artifact migrations", async () => {
+  const lines = [
+    headerLine("sess-migrate"),
+    requestHeaderLine(0),
+    assistantLine(1, { inputTokens: 100, outputTokens: 20 }),
+  ];
+  const { dir, sessionDir, logPath } = await makeTree({ compression: "none", lines });
+  const queuePath = path.join(dir, "queue.jsonl");
+  const cursors = {};
+
+  try {
+    await parseDshIncremental({ sessionFiles: [logPath], cursors, queuePath });
+    // Simulate the cursor written by the original PR before contribution
+    // ledgers were added.
+    delete cursors.dsh.sessions;
+    delete cursors.dsh.files[logPath].contributions;
+
+    const v3Path = path.join(sessionDir, "session.v3.jsonl");
+    fs.renameSync(logPath, v3Path);
+    const selectedV3 = await resolveDshSessionFiles({
+      TOKENTRACKER_DSH_HOME: path.join(dir, ".dsh"),
+    });
+    assert.deepEqual(selectedV3, [v3Path]);
+
+    const v3Result = await parseDshIncremental({
+      sessionFiles: selectedV3,
+      cursors,
+      queuePath,
+    });
+    assert.equal(v3Result.eventsAggregated, 1);
+    let rows = fs.readFileSync(queuePath, "utf8").trim().split("\n").map(JSON.parse);
+    let latest = rows.at(-1);
+    assert.equal(latest.total_tokens, 120, "artifact migration must not double-count the session");
+    assert.equal(latest.conversation_count, 1);
+    assert.equal(cursors.dsh.files[logPath], undefined);
+    assert.ok(cursors.dsh.files[v3Path]);
+
+    const v3ZstdPath = await writeSessionLog(
+      sessionDir,
+      "session.v3.jsonl.zstd",
+      lines,
+      { zstd: true },
+    );
+    fs.utimesSync(v3Path, new Date(T0 + 1000), new Date(T0 + 1000));
+    fs.utimesSync(v3ZstdPath, new Date(T0 + 2000), new Date(T0 + 2000));
+    const selectedZstd = await resolveDshSessionFiles({
+      TOKENTRACKER_DSH_HOME: path.join(dir, ".dsh"),
+    });
+    assert.deepEqual(selectedZstd, [v3ZstdPath]);
+
+    const zstdResult = await parseDshIncremental({
+      sessionFiles: selectedZstd,
+      cursors,
+      queuePath,
+    });
+    assert.equal(zstdResult.eventsAggregated, 1);
+    rows = fs.readFileSync(queuePath, "utf8").trim().split("\n").map(JSON.parse);
+    latest = rows.at(-1);
+    assert.equal(
+      latest.total_tokens,
+      120,
+      "plain/zstd migration must not double-count the session",
+    );
+    assert.equal(latest.conversation_count, 1);
+    assert.equal(cursors.dsh.files[v3Path], undefined);
+    assert.ok(cursors.dsh.files[v3ZstdPath]);
+
+    const noOp = await parseDshIncremental({
+      sessionFiles: selectedZstd,
+      cursors,
+      queuePath,
+    });
+    assert.equal(noOp.eventsAggregated, 0);
+    assert.equal(noOp.bucketsQueued, 0);
+    assert.equal(fs.readFileSync(queuePath, "utf8").trim().split("\n").length, rows.length);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("parseDshIncremental replaces a same-session artifact when seq is rewritten", async () => {
+  const { dir, sessionDir, logPath } = await makeTree({
+    compression: "none",
+    lines: [
+      headerLine("same-session"),
+      requestHeaderLine(99),
+      assistantLine(100, { inputTokens: 100, outputTokens: 20 }, { id: "rewritten-original" }),
+    ],
+  });
+  const replacementPath = path.join(sessionDir, "session.v3.jsonl");
+  const queuePath = path.join(dir, "queue.jsonl");
+  const cursors = {};
+
+  try {
+    await parseDshIncremental({ sessionFiles: [logPath], cursors, queuePath });
+    await writeSessionLog(sessionDir, "session.v3.jsonl", [
+      headerLine("same-session"),
+      requestHeaderLine(0),
+      assistantLine(1, { inputTokens: 100, outputTokens: 20 }, { id: "rewritten-original" }),
+    ]);
+    const migrated = await parseDshIncremental({
+      sessionFiles: [replacementPath],
+      cursors,
+      queuePath,
+    });
+    assert.equal(migrated.eventsAggregated, 1);
+    let rows = fs.readFileSync(queuePath, "utf8").trim().split("\n").map(JSON.parse);
+    assert.equal(rows.at(-1).total_tokens, 120);
+    assert.equal(rows.at(-1).conversation_count, 1);
+
+    const repeat = await parseDshIncremental({
+      sessionFiles: [replacementPath],
+      cursors,
+      queuePath,
+    });
+    assert.equal(repeat.eventsAggregated, 0);
+    rows = fs.readFileSync(queuePath, "utf8").trim().split("\n").map(JSON.parse);
+    assert.equal(rows.at(-1).total_tokens, 120);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("parseDshIncremental preserves archived sessions during another artifact migration", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-archived-migration-"));
+  const root = path.join(dir, ".dsh", "sessions", "--proj--");
+  const activeDir = path.join(root, "sess-active");
+  const archivedDir = path.join(root, "sess-archived");
+  fs.mkdirSync(activeDir, { recursive: true });
+  fs.mkdirSync(archivedDir, { recursive: true });
+  const activePath = await writeSessionLog(activeDir, "session.jsonl", [
+    headerLine("sess-active"),
+    requestHeaderLine(0),
+    assistantLine(1, { inputTokens: 100, outputTokens: 20 }),
+  ]);
+  const archivedPath = await writeSessionLog(archivedDir, "session.jsonl", [
+    headerLine("sess-archived"),
+    requestHeaderLine(0, "deepseek-v4-flash"),
+    assistantLine(
+      1,
+      { inputTokens: 30, outputTokens: 10 },
+      { model: "deepseek-v4-flash", time: T0 + 40 * 60 * 1000 },
+    ),
+  ]);
+  const activeV3Path = path.join(activeDir, "session.v3.jsonl");
+  const queuePath = path.join(dir, "queue.jsonl");
+  const cursors = {};
+
+  try {
+    await parseDshIncremental({
+      sessionFiles: [activePath, archivedPath],
+      cursors,
+      queuePath,
+    });
+    fs.unlinkSync(archivedPath);
+    await parseDshIncremental({ sessionFiles: [activePath], cursors, queuePath });
+
+    fs.renameSync(activePath, activeV3Path);
+    fs.utimesSync(activeV3Path, new Date(T0 + 1000), new Date(T0 + 1000));
+    const result = await parseDshIncremental({
+      sessionFiles: [activeV3Path],
+      cursors,
+      queuePath,
+    });
+    assert.equal(result.eventsAggregated, 1);
+
+    const rows = fs.readFileSync(queuePath, "utf8").trim().split("\n").map(JSON.parse);
+    const latestActive = rows.filter(
+      (row) => row.model === "deepseek-v4-pro" && row.hour_start === "2026-05-01T12:00:00.000Z",
+    ).at(-1);
+    const latestArchived = rows.filter(
+      (row) => row.model === "deepseek-v4-flash" && row.hour_start === "2026-05-01T12:30:00.000Z",
+    ).at(-1);
+    assert.equal(latestActive.total_tokens, 120);
+    assert.equal(latestActive.conversation_count, 1);
+    assert.equal(latestArchived.total_tokens, 40, "deleted session history must survive another migration");
+    assert.equal(latestArchived.conversation_count, 1);
+    assert.ok(cursors.dsh.sessions["sess-archived"]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("parseDshIncremental isolates an unreadable migration from healthy sessions", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-isolated-migration-"));
+  const root = path.join(dir, ".dsh", "sessions", "--proj--");
+  const activeDir = path.join(root, "sess-active");
+  const brokenDir = path.join(root, "sess-broken");
+  fs.mkdirSync(activeDir, { recursive: true });
+  fs.mkdirSync(brokenDir, { recursive: true });
+  const activePath = await writeSessionLog(activeDir, "session.jsonl", [
+    headerLine("sess-active"),
+    requestHeaderLine(0),
+    assistantLine(1, { inputTokens: 100, outputTokens: 20 }),
+  ]);
+  const brokenLines = [
+    headerLine("sess-broken"),
+    requestHeaderLine(0, "deepseek-v4-flash"),
+    assistantLine(
+      1,
+      { inputTokens: 30, outputTokens: 10 },
+      { model: "deepseek-v4-flash", time: T0 + 40 * 60 * 1000 },
+    ),
+  ];
+  const brokenPath = await writeSessionLog(brokenDir, "session.jsonl", brokenLines);
+  const activeV3Path = path.join(activeDir, "session.v3.jsonl");
+  const brokenV3Path = path.join(brokenDir, "session.v3.jsonl.zstd");
+  const queuePath = path.join(dir, "queue.jsonl");
+  const cursors = {};
+
+  try {
+    await parseDshIncremental({
+      sessionFiles: [activePath, brokenPath],
+      cursors,
+      queuePath,
+    });
+    fs.renameSync(activePath, activeV3Path);
+    fs.utimesSync(activeV3Path, new Date(T0 + 1000), new Date(T0 + 1000));
+    fs.writeFileSync(brokenV3Path, "not-a-zstd-frame");
+
+    const first = await parseDshIncremental({
+      sessionFiles: [activeV3Path, brokenV3Path],
+      cursors,
+      queuePath,
+    });
+    assert.equal(first.eventsAggregated, 1, "healthy migrations should proceed independently");
+    let rows = fs.readFileSync(queuePath, "utf8").trim().split("\n").map(JSON.parse);
+    let brokenLatest = rows.filter((row) => row.model === "deepseek-v4-flash").at(-1);
+    assert.equal(brokenLatest.total_tokens, 40);
+    assert.ok(cursors.dsh.files[brokenPath], "failed migration cursor should remain retryable");
+
+    await writeSessionLog(brokenDir, "session.v3.jsonl.zstd", brokenLines, { zstd: true });
+    const second = await parseDshIncremental({
+      sessionFiles: [activeV3Path, brokenV3Path],
+      cursors,
+      queuePath,
+    });
+    assert.equal(second.eventsAggregated, 1);
+    rows = fs.readFileSync(queuePath, "utf8").trim().split("\n").map(JSON.parse);
+    brokenLatest = rows.filter((row) => row.model === "deepseek-v4-flash").at(-1);
+    assert.equal(brokenLatest.total_tokens, 40, "retry must not double-count the recovered session");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("parseDshIncremental accepts a replacement session whose seq restarts", async () => {
   const { dir, logPath } = await makeTree({
     compression: "none",
@@ -452,7 +1034,7 @@ test("parseDshIncremental accepts a replacement session whose seq restarts", asy
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test("parseDshIncremental isolates corrupt logs and prunes deleted-session cursors", async () => {
+test("parseDshIncremental isolates corrupt logs and retains unidentified historical cursors", async () => {
   const { dir, sessionDir, logPath } = await makeTree({
     compression: "none",
     lines: [
@@ -484,7 +1066,7 @@ test("parseDshIncremental isolates corrupt logs and prunes deleted-session curso
   assert.equal(result.eventsAggregated, 1, "healthy sessions still aggregate");
   assert.ok(cursors.dsh.files[logPath]);
   assert.equal(cursors.dsh.files[corruptPath], undefined, "failed logs retry on a later sync");
-  assert.equal(cursors.dsh.files[deletedPath], undefined, "deleted sessions do not leak cursor state");
+  assert.ok(cursors.dsh.files[deletedPath], "unidentified historical state survives missing logs");
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -500,3 +1082,671 @@ test("parseDshIncremental is a no-op with no files", async () => {
   assert.equal(res.bucketsQueued, 0);
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test("isDshSessionLogName and parseDshVersion accept versioned and legacy session logs", () => {
+  assert.equal(isDshSessionLogName("session.jsonl"), true);
+  assert.equal(isDshSessionLogName("session.jsonl.zstd"), true);
+  assert.equal(isDshSessionLogName("session.v3.jsonl"), true);
+  assert.equal(isDshSessionLogName("session.v3.jsonl.zstd"), true);
+  assert.equal(isDshSessionLogName("session.v2.jsonl"), true);
+  assert.equal(isDshSessionLogName("session.v10.jsonl.zstd"), true);
+
+  assert.equal(isDshSessionLogName("session.log"), false);
+  assert.equal(isDshSessionLogName("session.v3.txt"), false);
+  assert.equal(isDshSessionLogName("v3.jsonl"), false);
+  assert.equal(isDshSessionLogName("sessions.jsonl"), false);
+  assert.equal(isDshSessionLogName(""), false);
+  assert.equal(isDshSessionLogName(null), false);
+
+  assert.equal(parseDshVersion("session.jsonl"), 0);
+  assert.equal(parseDshVersion("session.jsonl.zstd"), 0);
+  assert.equal(parseDshVersion("session.v3.jsonl"), 3);
+  assert.equal(parseDshVersion("session.v3.jsonl.zstd"), 3);
+  assert.equal(parseDshVersion("session.v12.jsonl"), 12);
+});
+
+test("resolveDshSessionFiles discovers v3 session logs and prefers v3 over legacy when tied", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-v3-files-"));
+  const root = path.join(dir, ".dsh", "sessions");
+  fs.mkdirSync(path.join(root, "--p1--", "s1"), { recursive: true });
+  fs.mkdirSync(path.join(root, "--p1--", "s2"), { recursive: true });
+
+  const s1V3 = path.join(root, "--p1--", "s1", "session.v3.jsonl.zstd");
+  fs.writeFileSync(s1V3, "v3 content\n");
+
+  // In s2, both legacy and v3 exist with identical timestamps
+  const s2Legacy = path.join(root, "--p1--", "s2", "session.jsonl");
+  const s2V3 = path.join(root, "--p1--", "s2", "session.v3.jsonl");
+  fs.writeFileSync(s2Legacy, "legacy\n");
+  fs.writeFileSync(s2V3, "v3\n");
+  fs.utimesSync(s2Legacy, new Date(T0), new Date(T0));
+  fs.utimesSync(s2V3, new Date(T0), new Date(T0));
+
+  const files = await resolveDshSessionFiles({ TOKENTRACKER_DSH_HOME: path.join(dir, ".dsh") });
+  assert.deepEqual(files, [
+    s1V3,
+    s2V3,
+  ]);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("parseDshIncremental parses DeepSeek Harness v3 session files end-to-end", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-v3-e2e-"));
+  const sessionDir = path.join(dir, "sessions", "--proj--", "sess-v3");
+  fs.mkdirSync(sessionDir, { recursive: true });
+  const logPath = path.join(sessionDir, "session.v3.jsonl");
+
+  const lines = [
+    JSON.stringify({ type: "session/start", version: 3, id: "sess-v3", createdAt: T0, cwd: "/proj" }),
+    JSON.stringify({
+      type: "request/header",
+      seq: 0,
+      time: T0,
+      data: { header: { config: { provider: "deepseek-official", model: "deepseek-v4-pro" } } },
+    }),
+    JSON.stringify({
+      type: "message/assistant",
+      seq: 1,
+      time: T0 + 1000,
+      data: {
+        turn: 1,
+        message: { role: "assistant", source: { model: "deepseek-v4-flash" } },
+        usage: {
+          inputTokens: 100,
+          outputTokens: 40,
+          cacheReadTokens: 50,
+          cacheWriteTokens: 10,
+          reasoningTokens: 20,
+        },
+      },
+    }),
+  ];
+  fs.writeFileSync(logPath, lines.join("\n") + "\n");
+
+  const queuePath = path.join(dir, "queue.jsonl");
+  const cursors = {};
+  const res = await parseDshIncremental({
+    sessionFiles: [logPath],
+    cursors,
+    queuePath,
+  });
+
+  assert.equal(res.recordsProcessed, 1);
+  assert.equal(res.eventsAggregated, 1);
+  assert.equal(res.bucketsQueued, 1);
+
+  const rows = (fs.readFileSync(queuePath, "utf8")).trim().split("\n").map(JSON.parse);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].source, "dsh");
+  assert.equal(rows[0].model, "deepseek-v4-flash");
+  assert.equal(rows[0].input_tokens, 100);
+  assert.equal(rows[0].cached_input_tokens, 50);
+  assert.equal(rows[0].cache_creation_input_tokens, 10);
+  assert.equal(rows[0].output_tokens, 40);
+  assert.equal(rows[0].reasoning_output_tokens, 20);
+  assert.equal(rows[0].total_tokens, 220);
+
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+
+// Fixtures for the seq-only cursor schema shipped before fork/replay repair.
+// Build the old ledger directly from raw deltas, not through the fixed parser.
+async function legacyDshState(files, queuePath, { ledger = true } = {}) {
+  const cursors = { hourly: { version: 3, buckets: {} }, dsh: { files: {}, sessions: {} } };
+  const empty = () => ({ input_tokens: 0, cached_input_tokens: 0,
+    cache_creation_input_tokens: 0, output_tokens: 0, reasoning_output_tokens: 0,
+    total_tokens: 0, billable_total_tokens: 0, total_cost_usd: 0, conversation_count: 0 });
+  for (const filePath of files) {
+    const parsed = extractDshSessionUsage(await readDshSessionText(filePath));
+    const contributions = {};
+    for (const delta of parsed.rawDeltas) {
+      const bucketStart = new Date(Math.floor(delta.timeMs / 1800000) * 1800000).toISOString();
+      const key = `dsh|${delta.model}|${bucketStart}`;
+      const contribution = contributions[key] ||= { model: delta.model, bucketStart, totals: empty() };
+      const bucket = cursors.hourly.buckets[key] ||= { totals: empty() };
+      const totals = { ...delta.totals, billable_total_tokens: delta.totals.total_tokens };
+      for (const [field, value] of Object.entries(totals)) {
+        contribution.totals[field] += value;
+        bucket.totals[field] += value;
+      }
+    }
+    const stat = fs.statSync(filePath);
+    cursors.dsh.files[filePath] = { inode: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs,
+      sessionId: parsed.sessionId, lastSeq: parsed.maxSeq, ...(ledger ? { contributions } : {}) };
+    if (ledger && parsed.sessionId) cursors.dsh.sessions[parsed.sessionId] = { lastPath: filePath, contributions };
+  }
+  if (!ledger) delete cursors.dsh.sessions;
+  const rows = Object.entries(cursors.hourly.buckets).map(([key, bucket]) => {
+    const [source, model, hour_start] = key.split("|");
+    bucket.queuedKey = Object.values(bucket.totals).join("|");
+    return { source, model, hour_start, ...bucket.totals };
+  });
+  fs.writeFileSync(queuePath, rows.map(JSON.stringify).join("\n") + "\n");
+  return JSON.parse(JSON.stringify(cursors));
+}
+
+function seededHeader(id, extra = {}) {
+  return JSON.stringify({ ...JSON.parse(headerLine(id)), isSeeded: true, ...extra });
+}
+
+function seedMarker(seq, inherited = true) {
+  return JSON.stringify({ type: "session/end-seed", seq, time: T0,
+    data: inherited ? { inherited: true } : {} });
+}
+
+function latestDshTotal(queuePath) {
+  if (!fs.existsSync(queuePath)) return 0;
+  const rows = fs.readFileSync(queuePath, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse);
+  const latest = new Map(rows.map((row) => [`${row.source}|${row.model}|${row.hour_start}`, row]));
+  return [...latest.values()].filter((row) => row.source === "dsh")
+    .reduce((sum, row) => sum + row.total_tokens, 0);
+}
+
+test("extractDshSessionUsage ignores nested inherited prefixes, not normal resume markers", () => {
+  const parsed = extractDshSessionUsage([
+    seededHeader("nested"), requestHeaderLine(0),
+    assistantLine(1, { inputTokens: 4000 }, { id: "inherited-root" }), seedMarker(2),
+    assistantLine(3, { inputTokens: 300 }, { id: "inherited-parent" }), seedMarker(4),
+    assistantLine(5, { inputTokens: 7 }, { id: "own-first" }), seedMarker(6, false),
+    assistantLine(7, { inputTokens: 3 }, { id: "own-second" }),
+    // Re-emitting an inherited message after the boundary is still a replay.
+    assistantLine(8, { inputTokens: 4000 }, { id: "inherited-root" }),
+  ].join("\n"));
+  assert.equal(parsed.seedComplete, true);
+  assert.deepEqual(parsed.deltas.map((delta) => delta.messageId), ["own-first", "own-second"]);
+  assert.equal(parsed.deltas.reduce((sum, delta) => sum + delta.totals.total_tokens, 0), 10);
+});
+
+test("extractDshSessionUsage recognizes legacy exclusive seq seedLength and incomplete seeds", () => {
+  for (const extra of [{ seedLength: 3 }, { data: { seedLength: 3 } }]) {
+    const parsed = extractDshSessionUsage([
+      seededHeader("legacy", extra), requestHeaderLine(0),
+      assistantLine(2, { inputTokens: 100 }), assistantLine(3, { inputTokens: 7 }),
+      seedMarker(4, false), assistantLine(5, { inputTokens: 3 }),
+    ].join("\n"));
+    assert.equal(parsed.seedComplete, true);
+    assert.equal(parsed.deltas.reduce((sum, delta) => sum + delta.totals.total_tokens, 0), 10);
+  }
+  for (const seedLength of [undefined, -1, "broken"]) {
+    const parsed = extractDshSessionUsage([
+      seededHeader("unfinished", { seedLength }), requestHeaderLine(0),
+      assistantLine(1, { inputTokens: 100 }), seedMarker(2, false),
+    ].join("\n"));
+    assert.equal(parsed.seedComplete, false);
+    assert.deepEqual(parsed.deltas, []);
+  }
+});
+
+for (const historical of [false, true]) {
+  test(`parseDshIncremental counts twenty forks once (${historical ? "historical repair" : "fresh"})`, async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-twenty-forks-"));
+    const queuePath = path.join(dir, "queue.jsonl");
+    const files = [];
+    const original = assistantLine(1, { inputTokens: 100, outputTokens: 20, cacheReadTokens: 4000 },
+      { id: "original-message" });
+    try {
+      for (let i = 0; i < 20; i++) {
+        files.push(await writeSessionLog(dir, `fork-${i}.jsonl`, [
+          seededHeader(`fork-${i}`), requestHeaderLine(0), original, seedMarker(2),
+          assistantLine(3, { inputTokens: 10 }, { id: `fork-own-${i}` }),
+        ]));
+      }
+      // Deliberately discover the origin last. Seed recognition must not rely
+      // on path order or on the origin even being present.
+      files.push(await writeSessionLog(dir, "parent.jsonl", [
+        headerLine("parent"), requestHeaderLine(0), original,
+      ]));
+      let cursors = historical ? await legacyDshState(files, queuePath) : {};
+      if (historical) assert.equal(latestDshTotal(queuePath), 86720);
+      const first = await parseDshIncremental({ sessionFiles: files, cursors, queuePath });
+      assert.equal(first.deferredMigrations, 0);
+      assert.equal(first.eventsAggregated, 21);
+      assert.equal(latestDshTotal(queuePath), 4320);
+      const queue = fs.readFileSync(queuePath, "utf8");
+      cursors = JSON.parse(JSON.stringify(cursors));
+      const second = await parseDshIncremental({ sessionFiles: files, cursors, queuePath });
+      assert.equal(second.eventsAggregated, 0);
+      assert.equal(second.bucketsQueued, 0);
+      assert.equal(fs.readFileSync(queuePath, "utf8"), queue);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
+test("parseDshIncremental persists replay ownership after its origin disappears", async () => {
+  const { dir, logPath } = await makeTree({ compression: "none", lines: [
+    headerLine("origin"), requestHeaderLine(0),
+    assistantLine(1, { inputTokens: 10 }, { id: "durable-id" }),
+  ] });
+  const queuePath = path.join(dir, "queue.jsonl");
+  let cursors = {};
+  try {
+    await parseDshIncremental({ sessionFiles: [logPath], cursors, queuePath });
+    fs.appendFileSync(logPath, assistantLine(2, { inputTokens: 10 }, { id: "durable-id" }) + "\n");
+    let result = await parseDshIncremental({ sessionFiles: [logPath], cursors, queuePath });
+    assert.equal(result.eventsAggregated, 0, "same id at a later seq is replay");
+    fs.unlinkSync(logPath);
+    await parseDshIncremental({ sessionFiles: [], cursors, queuePath });
+    assert.equal(cursors.dsh.messageOwners["a:durable-id"], "origin");
+    assert.ok(cursors.dsh.sessions.origin);
+    cursors = JSON.parse(JSON.stringify(cursors));
+    const copiedPath = await writeSessionLog(dir, "copy.jsonl", [
+      headerLine("copy"), requestHeaderLine(0),
+      assistantLine(1, { inputTokens: 10 }, { id: "durable-id" }),
+      assistantLine(2, { inputTokens: 7 }, { id: "genuine-id" }),
+    ]);
+    result = await parseDshIncremental({ sessionFiles: [copiedPath], cursors, queuePath });
+    assert.equal(result.eventsAggregated, 1);
+    assert.equal(latestDshTotal(queuePath), 17);
+    assert.ok(!JSON.stringify(cursors).includes('"content"'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("parseDshIncremental retains genuine ID-less seq and line-watermarked events", async () => {
+  const { dir, logPath } = await makeTree({ compression: "none", lines: [
+    headerLine("idless"), requestHeaderLine(0),
+    assistantLine(1, { inputTokens: 10 }, { id: null }),
+    assistantLine(undefined, { inputTokens: 3 }, { id: null }),
+  ] });
+  const queuePath = path.join(dir, "queue.jsonl");
+  let cursors = {};
+  try {
+    await parseDshIncremental({ sessionFiles: [logPath], cursors, queuePath });
+    cursors = JSON.parse(JSON.stringify(cursors));
+    fs.appendFileSync(logPath, [
+      assistantLine(2, { inputTokens: 7 }, { id: null }),
+      assistantLine(undefined, { inputTokens: 5 }, { id: null }), "",
+    ].join("\n"));
+    const appended = await parseDshIncremental({ sessionFiles: [logPath], cursors, queuePath });
+    assert.equal(appended.eventsAggregated, 2);
+    assert.equal(latestDshTotal(queuePath), 25);
+    cursors = JSON.parse(JSON.stringify(cursors));
+    assert.equal((await parseDshIncremental({ sessionFiles: [logPath], cursors, queuePath })).eventsAggregated, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+for (const ledger of [false, true]) {
+  test(`parseDshIncremental repairs repeated IDs from a verified historical prefix (ledger=${ledger})`, async () => {
+    const { dir, logPath } = await makeTree({ compression: "none", lines: [
+      headerLine("replayed"), requestHeaderLine(0),
+      assistantLine(1, { inputTokens: 10 }, { id: "same" }),
+      assistantLine(2, { inputTokens: 10 }, { id: "same" }),
+    ] });
+    const queuePath = path.join(dir, "queue.jsonl");
+    try {
+      const cursors = await legacyDshState([logPath], queuePath, { ledger });
+      assert.equal(latestDshTotal(queuePath), 20);
+      // This append is genuine and must not be subtracted with the old prefix.
+      fs.appendFileSync(logPath, assistantLine(3, { inputTokens: 7 }, { id: "appended" }) + "\n");
+      const result = await parseDshIncremental({ sessionFiles: [logPath], cursors, queuePath });
+      assert.equal(result.deferredMigrations, 0);
+      assert.equal(latestDshTotal(queuePath), 17);
+      assert.equal(cursors.dsh.files[logPath].accountingVersion, 2);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
+test("parseDshIncremental emits a zero replacement for fully inherited historical usage", async () => {
+  const { dir, logPath } = await makeTree({ compression: "none", lines: [
+    seededHeader("seed-only"), requestHeaderLine(0),
+    assistantLine(1, { inputTokens: 100 }, { id: "missing-origin" }), seedMarker(2),
+  ] });
+  const queuePath = path.join(dir, "queue.jsonl");
+  try {
+    const cursors = await legacyDshState([logPath], queuePath);
+    const result = await parseDshIncremental({ sessionFiles: [logPath], cursors, queuePath });
+    assert.equal(result.deferredMigrations, 0);
+    assert.equal(result.bucketsQueued, 1);
+    assert.equal(latestDshTotal(queuePath), 0);
+    const last = fs.readFileSync(queuePath, "utf8").trim().split("\n").map(JSON.parse).at(-1);
+    assert.equal(last.total_tokens, 0);
+    assert.equal(last.conversation_count, 0);
+    assert.deepEqual(cursors.dsh.sessions["seed-only"].contributions, {});
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("parseDshIncremental defers missing, corrupt and boundary-less history without erasing it", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-defer-history-"));
+  const queuePath = path.join(dir, "queue.jsonl");
+  try {
+    const files = [];
+    for (const id of ["active", "archived", "corrupt", "unfinished"]) {
+      files.push(await writeSessionLog(dir, `${id}.jsonl`, [
+        id === "unfinished" ? seededHeader(id) : headerLine(id), requestHeaderLine(0),
+        assistantLine(1, { inputTokens: 10 }, { id: `${id}-id` }),
+        assistantLine(2, { inputTokens: 10 }, { id: `${id}-id` }),
+      ]));
+    }
+    const cursors = await legacyDshState(files, queuePath);
+    fs.unlinkSync(files[1]);
+    fs.writeFileSync(files[2], "corrupt JSON\n");
+    const result = await parseDshIncremental({ sessionFiles: [files[0], files[2], files[3]], cursors, queuePath });
+    assert.equal(result.deferredMigrations, 3);
+    assert.equal(latestDshTotal(queuePath), 70, "only the verified active replay is repaired");
+    assert.equal(cursors.dsh.sessions.archived.contributions[Object.keys(cursors.dsh.sessions.archived.contributions)[0]].totals.total_tokens, 20);
+    assert.equal(cursors.dsh.sessions.corrupt.accountingVersion, undefined);
+    assert.equal(cursors.dsh.sessions.unfinished.accountingVersion, undefined);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("parseDshIncremental reports absent pre-ledger history without resetting it", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-absent-legacy-"));
+  try {
+    const missingPath = path.join(dir, "missing.jsonl");
+    const cursors = { dsh: { files: { [missingPath]: {
+      sessionId: "missing", inode: 42, size: 100, mtimeMs: 1, lastSeq: 9,
+    } } } };
+    const result = await parseDshIncremental({ sessionFiles: [], cursors, queuePath: path.join(dir, "queue.jsonl") });
+    assert.equal(result.deferredMigrations, 1);
+    assert.equal(cursors.dsh.files[missingPath].lastSeq, 9);
+    assert.ok(cursors.dsh.deferredMigrations.reasons.includes("history-unverified"));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("parseDshIncremental rejects cropped history even when replay totals cover the old bucket", async () => {
+  const { dir, logPath } = await makeTree({ compression: "none", lines: [
+    headerLine("cropped"), requestHeaderLine(0),
+    assistantLine(1, { inputTokens: 10 }, { id: "genuine-lost" }),
+    assistantLine(2, { inputTokens: 100 }, { id: "copied" }),
+  ] });
+  const queuePath = path.join(dir, "queue.jsonl");
+  try {
+    const cursors = await legacyDshState([logPath], queuePath);
+    await writeSessionLog(path.dirname(logPath), path.basename(logPath), [
+      headerLine("cropped"), requestHeaderLine(0),
+      assistantLine(1, { inputTokens: 100 }, { id: "copied" }),
+      assistantLine(2, { inputTokens: 100 }, { id: "copied" }), seedMarker(3),
+    ]);
+    const result = await parseDshIncremental({ sessionFiles: [logPath], cursors, queuePath });
+    assert.equal(result.deferredMigrations, 1);
+    assert.equal(latestDshTotal(queuePath), 110);
+    assert.ok(cursors.dsh.deferredMigrations.reasons.includes("historical-prefix-unverified"));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+for (const historical of [false, true]) {
+  test(`parseDshIncremental rolls back all existing state on queue failure (historical=${historical})`, async () => {
+    const { dir, logPath } = await makeTree({ compression: "none", lines: [
+      headerLine("transaction"), requestHeaderLine(0),
+      assistantLine(1, { inputTokens: 10 }, { id: "transaction-message" }),
+      assistantLine(2, { inputTokens: 10 }, { id: "transaction-message" }),
+    ] });
+    const queuePath = path.join(dir, "queue.jsonl");
+    try {
+      let cursors = historical ? await legacyDshState([logPath], queuePath) : {};
+      if (!historical) await parseDshIncremental({ sessionFiles: [logPath], cursors, queuePath });
+      cursors = JSON.parse(JSON.stringify(cursors));
+      fs.appendFileSync(logPath, assistantLine(3, { inputTokens: 7 }, { id: "new-transaction-message" }) + "\n");
+      const before = structuredClone(cursors);
+      const badQueue = path.join(dir, "queue-directory");
+      fs.mkdirSync(badQueue);
+      await assert.rejects(parseDshIncremental({ sessionFiles: [logPath], cursors, queuePath: badQueue }));
+      assert.deepEqual(cursors, before, "failed append must not commit ledgers, owners, metadata or hourly totals");
+      await parseDshIncremental({ sessionFiles: [logPath], cursors, queuePath });
+      assert.equal(latestDshTotal(queuePath), 17);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
+test("parseDshIncremental repairs legacy usage across plain/zstd and version migration", async () => {
+  const lines = [seededHeader("migrated-fork"), requestHeaderLine(0),
+    assistantLine(1, { inputTokens: 100 }, { id: "parent-migration" }), seedMarker(2),
+    assistantLine(3, { inputTokens: 10 }, { id: "own-migration" })];
+  const { dir, logPath, sessionDir } = await makeTree({ compression: "none", lines });
+  const queuePath = path.join(dir, "queue.jsonl");
+  try {
+    let cursors = await legacyDshState([logPath], queuePath);
+    const compressed = await writeSessionLog(sessionDir, "session.v3.jsonl.zstd", lines, { zstd: true });
+    const first = await parseDshIncremental({ sessionFiles: [compressed], cursors, queuePath });
+    assert.equal(first.deferredMigrations, 0);
+    assert.equal(latestDshTotal(queuePath), 10);
+    const plain = await writeSessionLog(sessionDir, "session.v4.jsonl", lines);
+    fs.unlinkSync(compressed);
+    cursors = JSON.parse(JSON.stringify(cursors));
+    const second = await parseDshIncremental({ sessionFiles: [plain], cursors, queuePath });
+    assert.equal(second.deferredMigrations, 0);
+    assert.equal(latestDshTotal(queuePath), 10);
+    assert.equal(cursors.dsh.messageOwners["a:own-migration"], "migrated-fork");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("parseDshIncremental cannot use a detected same-size rewrite as its historical baseline", async () => {
+  const oldMarker = JSON.stringify({ type: "session/end-seed", seq: 3, time: T0, data: { inherited: false } });
+  const { dir, logPath } = await makeTree({ compression: "none", lines: [
+    headerLine("same-size"), requestHeaderLine(0),
+    assistantLine(1, { inputTokens: 10 }, { id: "ownaaa" }),
+    assistantLine(2, { inputTokens: 100 }, { id: "copied" }), oldMarker,
+  ] });
+  const queuePath = path.join(dir, "queue.jsonl");
+  try {
+    fs.utimesSync(logPath, new Date(T0), new Date(T0));
+    const cursors = await legacyDshState([logPath], queuePath);
+    const beforeSize = cursors.dsh.files[logPath].size;
+    await writeSessionLog(path.dirname(logPath), path.basename(logPath), [
+      headerLine("same-size"), requestHeaderLine(0),
+      assistantLine(1, { inputTokens: 10 }, { id: "copied" }),
+      assistantLine(2, { inputTokens: 100 }, { id: "copied" }), seedMarker(3),
+    ]);
+    fs.appendFileSync(logPath, " "); // false -> true removes exactly one byte.
+    const descriptor = fs.openSync(logPath, "r+");
+    try {
+      assert.equal(fs.fstatSync(descriptor).size, beforeSize);
+      fs.futimesSync(descriptor, new Date(T0 + 1000), new Date(T0 + 1000));
+    } finally {
+      fs.closeSync(descriptor);
+    }
+    const result = await parseDshIncremental({ sessionFiles: [logPath], cursors, queuePath });
+    assert.equal(result.deferredMigrations, 1);
+    assert.equal(latestDshTotal(queuePath), 110);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+for (const historical of [false, true]) {
+  test(`parseDshIncremental defers a lost session header rather than replaying its usage (historical=${historical})`, async () => {
+    const event = assistantLine(1, { inputTokens: 100 }, { id: "header-loss", model: "deepseek-v4-pro" });
+    const { dir, logPath } = await makeTree({ compression: "none", lines: [headerLine("known"), event] });
+    const queuePath = path.join(dir, "queue.jsonl");
+    try {
+      const cursors = historical ? await legacyDshState([logPath], queuePath) : {};
+      if (!historical) await parseDshIncremental({ sessionFiles: [logPath], cursors, queuePath });
+      fs.writeFileSync(logPath, `${event}\n`);
+      const result = await parseDshIncremental({ sessionFiles: [logPath], cursors, queuePath });
+      assert.equal(result.eventsAggregated, 0);
+      assert.equal(result.deferredMigrations, 1);
+      assert.equal(latestDshTotal(queuePath), 100);
+      assert.equal(cursors.dsh.files[logPath].sessionId, "known");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
+test("parseDshIncremental verifies historical event identities across artifact replacement", async () => {
+  const { dir, logPath, sessionDir } = await makeTree({ compression: "none", lines: [
+    headerLine("evidence"), requestHeaderLine(0),
+    assistantLine(1, { inputTokens: 10 }, { id: "genuine" }),
+    assistantLine(2, { inputTokens: 100 }, { id: "copy" }),
+  ] });
+  const queuePath = path.join(dir, "queue.jsonl");
+  try {
+    const cursors = await legacyDshState([logPath], queuePath);
+    const replacement = await writeSessionLog(sessionDir, "session.v3.jsonl", [
+      seededHeader("evidence"), requestHeaderLine(0),
+      assistantLine(1, { inputTokens: 100 }, { id: "copy" }),
+      assistantLine(2, { inputTokens: 100 }, { id: "copy" }), seedMarker(3),
+    ]);
+    const result = await parseDshIncremental({ sessionFiles: [replacement], cursors, queuePath });
+    assert.equal(result.deferredMigrations, 1);
+    assert.equal(latestDshTotal(queuePath), 110, "the original readable prefix does not prove a cropped candidate");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("parseDshIncremental preserves already-corrected ID-less history when a replacement gains a seed marker", async () => {
+  const event = assistantLine(1, { inputTokens: 10 }, { id: null });
+  const { dir, logPath, sessionDir } = await makeTree({ compression: "none", lines: [
+    headerLine("current-idless"), requestHeaderLine(0), event,
+  ] });
+  const queuePath = path.join(dir, "queue.jsonl");
+  try {
+    const cursors = {};
+    await parseDshIncremental({ sessionFiles: [logPath], cursors, queuePath });
+    const replacement = await writeSessionLog(sessionDir, "session.v3.jsonl", [
+      seededHeader("current-idless"), requestHeaderLine(0), event, seedMarker(2),
+    ]);
+    const result = await parseDshIncremental({ sessionFiles: [replacement], cursors, queuePath });
+    assert.equal(result.deferredMigrations, 1);
+    assert.equal(latestDshTotal(queuePath), 10);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("parseDshIncremental backfills a missing ledger without stealing another session's ownership", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-backfill-owner-"));
+  const queuePath = path.join(dir, "queue.jsonl");
+  const event = assistantLine(1, { inputTokens: 100 }, { id: "shared-owner", model: "deepseek-v4-pro" });
+  try {
+    const origin = await writeSessionLog(dir, "origin.jsonl", [headerLine("owner"), event]);
+    const copy = await writeSessionLog(dir, "copy.jsonl", [headerLine("copy"), event]);
+    const cursors = {};
+    await parseDshIncremental({ sessionFiles: [origin, copy], cursors, queuePath });
+    assert.equal(latestDshTotal(queuePath), 100);
+    delete cursors.dsh.sessions.copy;
+    delete cursors.dsh.files[copy].contributions;
+    await parseDshIncremental({ sessionFiles: [origin, copy], cursors, queuePath });
+    assert.deepEqual(cursors.dsh.sessions.copy.contributions, {});
+    fs.utimesSync(copy, new Date(T0), new Date(T0));
+    await parseDshIncremental({ sessionFiles: [origin, copy], cursors, queuePath });
+    assert.deepEqual(cursors.dsh.sessions.copy.contributions, {});
+    assert.equal(latestDshTotal(queuePath), 100);
+    assert.equal(cursors.dsh.messageOwners["a:shared-owner"], "owner");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("parseDshIncremental reparses a whole session when an already-tracked alias appends", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-alias-append-"));
+  const queuePath = path.join(dir, "queue.jsonl");
+  const event = assistantLine(1, { inputTokens: 100 }, { id: "alias-first", model: "deepseek-v4-pro" });
+  try {
+    const first = await writeSessionLog(dir, "first.jsonl", [headerLine("same-session"), event]);
+    const second = await writeSessionLog(dir, "second.jsonl", [headerLine("same-session"), event]);
+    let cursors = {};
+    await parseDshIncremental({ sessionFiles: [first, second], cursors, queuePath });
+    assert.equal(latestDshTotal(queuePath), 100);
+    cursors = JSON.parse(JSON.stringify(cursors));
+    fs.appendFileSync(first, assistantLine(2, { inputTokens: 10 },
+      { id: "alias-second", model: "deepseek-v4-pro" }) + "\n");
+    const changed = await parseDshIncremental({ sessionFiles: [first, second], cursors, queuePath });
+    assert.equal(changed.deferredMigrations, 0);
+    assert.equal(latestDshTotal(queuePath), 110);
+    const queue = fs.readFileSync(queuePath, "utf8");
+    cursors = JSON.parse(JSON.stringify(cursors));
+    const repeat = await parseDshIncremental({ sessionFiles: [first, second], cursors, queuePath });
+    assert.equal(repeat.eventsAggregated, 0);
+    assert.equal(fs.readFileSync(queuePath, "utf8"), queue);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("parseDshIncremental defers ambiguous pre-fix alias ledgers", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-legacy-aliases-"));
+  const queuePath = path.join(dir, "queue.jsonl");
+  const event = assistantLine(1, { inputTokens: 100 }, { id: "legacy-shared", model: "deepseek-v4-pro" });
+  try {
+    const first = await writeSessionLog(dir, "first.jsonl", [headerLine("same-session"), event]);
+    const second = await writeSessionLog(dir, "second.jsonl", [headerLine("same-session"), event]);
+    const cursors = await legacyDshState([first, second], queuePath);
+    const result = await parseDshIncremental({ sessionFiles: [second], cursors, queuePath });
+    assert.equal(result.deferredMigrations, 2);
+    assert.equal(latestDshTotal(queuePath), 200);
+    assert.ok(cursors.dsh.files[first]);
+    assert.ok(cursors.dsh.files[second]);
+    assert.ok(cursors.dsh.deferredMigrations.reasons.includes("ambiguous-legacy-session-aliases"));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+for (const divergentTokens of [10, 20]) {
+  test(`parseDshIncremental defers a divergent alias with equal/larger totals (${divergentTokens})`, async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-divergent-alias-"));
+    const queuePath = path.join(dir, "queue.jsonl");
+    const firstEvent = assistantLine(1, { inputTokens: 100 }, { id: "shared", model: "deepseek-v4-pro" });
+    try {
+      const first = await writeSessionLog(dir, "first.jsonl", [headerLine("divergent"), firstEvent]);
+      const second = await writeSessionLog(dir, "second.jsonl", [headerLine("divergent"), firstEvent]);
+      let cursors = {};
+      await parseDshIncremental({ sessionFiles: [first, second], cursors, queuePath });
+      fs.appendFileSync(first, assistantLine(2, { inputTokens: 10 },
+        { id: "first-only", model: "deepseek-v4-pro" }) + "\n");
+      await parseDshIncremental({ sessionFiles: [first, second], cursors, queuePath });
+      assert.equal(latestDshTotal(queuePath), 110);
+      cursors = JSON.parse(JSON.stringify(cursors));
+      fs.appendFileSync(second, assistantLine(2, { inputTokens: divergentTokens },
+        { id: "second-only", model: "deepseek-v4-pro" }) + "\n");
+      const result = await parseDshIncremental({ sessionFiles: [first, second], cursors, queuePath });
+      assert.equal(result.deferredMigrations, 1);
+      assert.equal(latestDshTotal(queuePath), 110, "known first-only usage must not be replaced by unrelated counts");
+      assert.equal(cursors.dsh.messageOwners["a:first-only"], "divergent");
+      assert.equal(cursors.dsh.messageOwners["a:second-only"], undefined);
+      assert.ok(cursors.dsh.deferredMigrations.reasons.includes("replacement-drops-owned-message"));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
+for (const missing of [false, true]) {
+  test("parseDshIncremental preserves unidentified legacy history (missing=" + missing + ")", async () => {
+    const { dir, logPath } = await makeTree({ compression: "none", lines: [
+      JSON.stringify({ type: "session", version: 0, createdAt: T0 }),
+      assistantLine(1, { inputTokens: 10, outputTokens: 5, reasoningTokens: 2 },
+        { id: "unidentified-history", model: "deepseek-v4-pro" }),
+    ] });
+    const queuePath = path.join(dir, "queue.jsonl");
+    try {
+      let cursors = await legacyDshState([logPath], queuePath);
+      assert.equal(cursors.dsh.files[logPath].sessionId, null);
+      assert.deepEqual(cursors.dsh.sessions, {});
+      if (missing) fs.unlinkSync(logPath);
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const result = await parseDshIncremental({
+          sessionFiles: missing ? [] : [logPath], cursors, queuePath,
+        });
+        assert.equal(result.deferredMigrations, 1);
+        assert.equal(latestDshTotal(queuePath), 17);
+        assert.equal(cursors.dsh.files[logPath].accountingVersion, undefined);
+        cursors = JSON.parse(JSON.stringify(cursors));
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}

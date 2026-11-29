@@ -39,6 +39,9 @@ enum LimitResetProviderIconCatalog {
         case "qoder": return "qoder.svg"
         case "codingPlan": return "volcano-ark.svg"
         case "agentPlan": return "volcano-ark.svg"
+        case "devin": return "devin.svg"
+        case "workbuddy": return "codebuddy.svg"
+        case "workbuddyAi": return "codebuddy.svg"
         default: return nil
         }
     }
@@ -108,6 +111,13 @@ struct WeeklyLimitResetDetector {
             // Need a full prior baseline (percent + reset time). First observation only
             // records a baseline — never celebrates.
             guard let prevPercent, let prevReset else { continue }
+            // Antigravity can report "now + 7d" on every poll. Keep the
+            // earliest promised deadline until it arrives, while continuing
+            // to track usage drops against the latest percentage (#1178).
+            if reading.provider == "antigravity", now < prevReset {
+                updated.lastResetAt[key] = min(prevReset, curReset)
+                continue
+            }
             // The window must have actually rolled over: its reset_at advanced to a
             // new period, not merely a percentage that dipped.
             guard curReset > prevReset + resetAdvanceTolerance else { continue }
@@ -233,11 +243,18 @@ extension UsageLimitsResponse {
         if let kimi { addGeneric("kimi", kimi.configured, kimi.error, [("primary", Strings.kimiWeeklyLabel, kimi.primaryWindow), ("secondary", Strings.kimiFiveHourLabel, kimi.secondaryWindow), ("tertiary", Strings.kimiTotalLabel, kimi.tertiaryWindow)]) }
         if let grok { addGeneric("grok", grok.configured, grok.error, [("primary", Strings.grokPrimaryLabel(periodType: grok.periodType), grok.primaryWindow), ("secondary", Strings.grokOndemandLabel, grok.secondaryWindow)]) }
         if let copilot { addGeneric("copilot", copilot.configured, copilot.error, [("primary", "Premium", copilot.primaryWindow), ("secondary", "Chat", copilot.secondaryWindow)]) }
-        if let zcode {
+        if let zcode, zcode.planKind != "coding-plan", let buckets = zcode.labeledBuckets {
+            // Start plans: one reading per server-labelled bucket, keyed by entitlement so
+            // promotional grants and daily allowances stay distinct across polls.
+            addGeneric("zcode", zcode.configured, zcode.error, buckets.map { ("bucket.\($0.key)", $0.label, $0.window) })
+        } else if let zcode {
             let labels = zcode.planKind == "coding-plan"
                 ? [("primary", "5h", zcode.primaryWindow), ("secondary", "Weekly", zcode.secondaryWindow), ("tertiary", "Tools", zcode.tertiaryWindow)]
                 : [("primary", "GLM-5.2", zcode.primaryWindow), ("secondary", "GLM-5-Turbo", zcode.secondaryWindow), ("tertiary", "Tools", zcode.tertiaryWindow)]
             addGeneric("zcode", zcode.configured, zcode.error, labels)
+        }
+        for (key, label, window) in customCreditWindows {
+            out.append(("customCredits", "customCredits.\(key)", label, window.usedPercent, parseResetSeconds(iso: window.resetAt)))
         }
         if let opencodeGo {
             addGeneric("opencodeGo", opencodeGo.configured, opencodeGo.error, [
@@ -255,12 +272,14 @@ extension UsageLimitsResponse {
         if let qoder {
             addGeneric("qoder", qoder.configured, qoder.error, [
                 ("primary", Strings.qoderPlanLabel, qoder.primaryWindow),
+                ("tertiary", Strings.qoderAddonLabel, qoder.tertiaryWindow),
                 ("secondary", Strings.qoderBonusLabel, qoder.secondaryWindow),
             ])
         }
         if let qoderCn {
             addGeneric("qoderCn", qoderCn.configured, qoderCn.error, [
                 ("primary", Strings.qoderPlanLabel, qoderCn.primaryWindow),
+                ("tertiary", Strings.qoderAddonLabel, qoderCn.tertiaryWindow),
                 ("secondary", Strings.qoderBonusLabel, qoderCn.secondaryWindow),
             ])
         }
@@ -276,6 +295,24 @@ extension UsageLimitsResponse {
                 ("primary", "5h", agentPlan.primaryWindow),
                 ("secondary", "Weekly", agentPlan.secondaryWindow),
                 ("tertiary", "Monthly", agentPlan.tertiaryWindow),
+            ])
+        }
+        if let devin {
+            addGeneric("devin", devin.configured, devin.error, [
+                ("primary", "Daily", devin.primaryWindow),
+                ("secondary", "Weekly", devin.secondaryWindow),
+            ])
+        }
+        if let workbuddy {
+            addGeneric("workbuddy", workbuddy.configured, workbuddy.error, [
+                ("primary", Strings.workbuddyPlanLabel, workbuddy.primaryWindow),
+                ("secondary", Strings.workbuddyAddonLabel, workbuddy.secondaryWindow),
+            ])
+        }
+        if let workbuddyAi {
+            addGeneric("workbuddyAi", workbuddyAi.configured, workbuddyAi.error, [
+                ("primary", Strings.workbuddyPlanLabel, workbuddyAi.primaryWindow),
+                ("secondary", Strings.workbuddyAddonLabel, workbuddyAi.secondaryWindow),
             ])
         }
 

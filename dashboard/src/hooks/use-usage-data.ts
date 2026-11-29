@@ -24,6 +24,7 @@ export function useUsageData({
   tzOffsetMinutes,
   now,
   deviceId = null,
+  localHistoryRevision = 0,
 }: any = {}) {
   const scopeKey = "local";
   const [daily, setDaily] = useState<any[]>([]);
@@ -44,7 +45,7 @@ export function useUsageData({
       ? includeSummary ? "daily-summary" : "daily-only"
       : "summary";
     const tzKey = getTimeZoneCacheKey({ timeZone, offsetMinutes: tzOffsetMinutes });
-    return `tokentracker.usage.${cacheKey}.${scopeKey}.${host}.${from}.${to}.${dataKey}.${tzKey}.${deviceScope}`;
+    return `tokentracker.usage.${cacheKey}.${scopeKey}.${host}.${from}.${to}.${dataKey}.${tzKey}.${deviceScope}${localHistoryRevision ? `.r${localHistoryRevision}` : ""}`;
   })();
 
   const readCache = useCallback(() => {

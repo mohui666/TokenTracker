@@ -9,6 +9,16 @@ const { cmdWrapped } = require("./commands/wrapped");
 const { cmdSessions } = require("./commands/sessions");
 
 async function run(argv) {
+  // Best-effort Sentry init (no-op without DSN / when telemetry opted out).
+  try {
+    const { initSentry } = require("./lib/sentry");
+    const { resolveTrackerPaths } = require("./lib/tracker-paths");
+    const { trackerDir } = await resolveTrackerPaths().catch(() => ({ trackerDir: null }));
+    await initSentry({ trackerDir });
+  } catch {
+    /* never block CLI startup on telemetry */
+  }
+
   const [command, ...rest] = argv;
 
   // No args → launch dashboard

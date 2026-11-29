@@ -17,6 +17,7 @@
  */
 
 import { copy } from "./copy";
+import { formatChineseNumber } from "./format";
 
 const QUIPS = {
   "en": {
@@ -236,11 +237,11 @@ const SYNCING_QUIPS = {
 
 // Hover-bubble labels (the dynamic usage line is composed in pet.jsx).
 const PET_LABELS = {
-  "en": { today: "Today", noUsage: "No usage yet today", offline: "Offline · can't reach the server", syncing: "Syncing…" },
-  "zh-CN": { today: "今日", noUsage: "今天还没有用量", offline: "离线 · 连不上服务", syncing: "正在同步…" },
-  "zh-TW": { today: "今日", noUsage: "今天還沒有用量", offline: "離線 · 連不上服務", syncing: "正在同步…" },
-  "ja": { today: "今日", noUsage: "今日はまだ使用なし", offline: "オフライン · サーバーに接続できません", syncing: "同期中…" },
-  "ko": { today: "오늘", noUsage: "오늘 사용 없음", offline: "오프라인 · 서버에 연결할 수 없음", syncing: "동기화 중…" },
+  "en": { today: "Today", newUsage: "New usage", noUsage: "No usage yet today", offline: "Offline · can't reach the server", syncing: "Syncing…" },
+  "zh-CN": { today: "今日", newUsage: "新增用量", noUsage: "今天还没有用量", offline: "离线 · 连不上服务", syncing: "正在同步…" },
+  "zh-TW": { today: "今日", newUsage: "新增用量", noUsage: "今天還沒有用量", offline: "離線 · 連不上服務", syncing: "正在同步…" },
+  "ja": { today: "今日", newUsage: "新しい使用量", noUsage: "今日はまだ使用なし", offline: "オフライン · サーバーに接続できません", syncing: "同期中…" },
+  "ko": { today: "오늘", newUsage: "새 사용량", noUsage: "오늘 사용 없음", offline: "오프라인 · 서버에 연결할 수 없음", syncing: "동기화 중…" },
 };
 
 /** Localized hover-bubble labels for the given locale. */
@@ -291,7 +292,8 @@ function cap(s) {
  * Compact token formatter (1 decimal K/M/B) — matches the tray's UsagePoller.FormatTokens
  * and the macOS TokenFormatter.formatCompact so every surface reads the same number.
  */
-export function formatCompactTokens(n) {
+export function formatCompactTokens(n, { unitSystem } = {}) {
+  if (unitSystem === "chinese") return formatChineseNumber(n, { decimals: 1 });
   if (n >= 1_000_000_000) return (n / 1_000_000_000).toFixed(1) + "B";
   if (n >= 1_000_000) return (n / 1_000_000).toFixed(1) + "M";
   if (n >= 1_000) return (n / 1_000).toFixed(1) + "K";
@@ -319,6 +321,9 @@ const PET_LIMIT_PROVIDER_NAMES = {
 const PET_LIMIT_PROVIDER_COPY_NAME_KEYS = {
   agentPlan: "limits.provider.ark_agent_plan",
   commandCode: "limits.provider.command_code",
+  devin: "limits.provider.devin",
+  workbuddy: "limits.provider.workbuddy",
+  workbuddyAi: "limits.provider.workbuddy_ai",
 };
 
 // Unix timestamps are normally seconds; values above this order of magnitude
@@ -352,11 +357,42 @@ function petLimitResetDistance(value) {
 }
 
 /** Read every configured provider window from the limits payload. */
+/**
+ * ZCode windows as [label, window] pairs, mirroring the limits panel: coding plans use
+ * 5h / Weekly / Tools, start plans use the server-labelled buckets (daily allowances
+ * and promotional grants), and payloads without bucket labels keep the fixed GLM labels.
+ */
+function zcodeQuipWindows(zcode) {
+  if (zcode?.plan_kind === "coding-plan") {
+    return [["5h", zcode.primary_window], ["Weekly", zcode.secondary_window], ["Tools", zcode.tertiary_window]];
+  }
+  const labeled = Array.isArray(zcode?.buckets) ? zcode.buckets.filter((b) => b?.label && b.window) : [];
+  if (labeled.length) return labeled.map((b) => [b.label, b.window]);
+  return [["GLM-5.2", zcode?.primary_window], ["GLM-5 Turbo", zcode?.secondary_window], ["Other", zcode?.tertiary_window]];
+}
+
+const GROK_PRODUCT_LABEL_KEYS = {
+  GrokBuild: "limits.label.grok_build",
+  GrokBot: "limits.label.grok_bot",
+  GrokChat: "limits.label.grok_chat",
+  GrokImagine: "limits.label.grok_imagine",
+  GrokVoice: "limits.label.grok_voice",
+  Cursor: "limits.label.grok_cursor",
+};
+
+/** Limits-page label for a Grok product share. Known ids use copy(); a new id uses the server label. */
+function grokProductPetLabel(entry) {
+  const product = typeof entry?.product === "string" ? entry.product : "";
+  const key = GROK_PRODUCT_LABEL_KEYS[product];
+  if (key) return copy(key);
+  return typeof entry?.label === "string" ? entry.label.trim() : "";
+}
+
 function collectPetLimitRows(limits) {
   if (!limits || typeof limits !== "object") return [];
 
   const rows = [];
-  const addWindow = (providerId, windowLabel, provider, window, getUsed, getReset = (w) => w?.reset_at) => {
+  const addWindow = (providerId, windowLabel, provider, window, getUsed, getReset = (w) => w?.reset_at, extra = null) => {
     if (provider?.configured !== true || provider?.error != null || !window) return;
     const raw = Number(getUsed(window));
     if (!Number.isFinite(raw)) return;
@@ -367,6 +403,7 @@ function collectPetLimitRows(limits) {
       window: windowLabel,
       usedPercent: Math.min(100, Math.max(0, raw)),
       resetAt: getReset(window),
+      ...(extra && typeof extra === "object" ? extra : {}),
     });
   };
   const addGeneric = (providerId, provider, windows) => {
@@ -397,6 +434,13 @@ function collectPetLimitRows(limits) {
   addGeneric("kimi", limits.kimi, [["Weekly", limits.kimi?.primary_window], ["5h", limits.kimi?.secondary_window], ["Total", limits.kimi?.tertiary_window]]);
   addGeneric("kiro", limits.kiro, [["Month", limits.kiro?.primary_window], ["Bonus", limits.kiro?.secondary_window]]);
   addGeneric("grok", limits.grok, [["Month", limits.grok?.primary_window], ["On-demand", limits.grok?.secondary_window]]);
+  if (limits.grok?.configured === true && limits.grok?.error == null && Array.isArray(limits.grok.products)) {
+    for (const entry of limits.grok.products) {
+      const label = grokProductPetLabel(entry);
+      if (!label) continue;
+      addWindow("grok", label, limits.grok, entry?.window, (w) => w?.used_percent, (w) => w?.reset_at, { share: true });
+    }
+  }
   addGeneric("copilot", limits.copilot, [["Premium", limits.copilot?.primary_window], ["Chat", limits.copilot?.secondary_window]]);
   addGeneric("antigravity", limits.antigravity, [
     ["Claude weekly", limits.antigravity?.primary_window],
@@ -404,7 +448,7 @@ function collectPetLimitRows(limits) {
     ["Gemini weekly", limits.antigravity?.tertiary_window],
     ["Gemini 5h", limits.antigravity?.quaternary_window],
   ]);
-  addGeneric("zcode", limits.zcode, [["GLM-5.2", limits.zcode?.primary_window], ["GLM-5 Turbo", limits.zcode?.secondary_window], ["Other", limits.zcode?.tertiary_window]]);
+  addGeneric("zcode", limits.zcode, zcodeQuipWindows(limits.zcode));
   addGeneric("opencodeGo", limits.opencodeGo, [["5h", limits.opencodeGo?.primary_window], ["Weekly", limits.opencodeGo?.secondary_window], ["Month", limits.opencodeGo?.tertiary_window]]);
   addGeneric("qoder", limits.qoder, [["Credits", limits.qoder?.primary_window], ["Ultimate Free Calls", limits.qoder?.secondary_window]]);
   addGeneric("commandCode", limits.commandCode, [
@@ -416,6 +460,18 @@ function collectPetLimitRows(limits) {
     ["5h", limits.agentPlan?.primary_window],
     [copy("limits.label.ark_agent_plan_weekly"), limits.agentPlan?.secondary_window],
     [copy("limits.label.ark_agent_plan_monthly"), limits.agentPlan?.tertiary_window],
+  ]);
+  addGeneric("devin", limits.devin, [
+    [copy("limits.label.devin_daily"), limits.devin?.primary_window],
+    [copy("limits.label.devin_weekly"), limits.devin?.secondary_window],
+  ]);
+  addGeneric("workbuddy", limits.workbuddy, [
+    [copy("limits.label.workbuddy_plan"), limits.workbuddy?.primary_window],
+    [copy("limits.label.workbuddy_addon"), limits.workbuddy?.secondary_window],
+  ]);
+  addGeneric("workbuddyAi", limits.workbuddyAi, [
+    [copy("limits.label.workbuddy_plan"), limits.workbuddyAi?.primary_window],
+    [copy("limits.label.workbuddy_addon"), limits.workbuddyAi?.secondary_window],
   ]);
 
   rows.sort((a, b) => {
@@ -451,7 +507,8 @@ export function getPetLimitDisplay(locale, reading, displayMode = "used") {
   if (!reading) return null;
   const loc = normalizePetLocale(locale);
   const raw = Math.min(100, Math.max(0, Number(reading.usedPercent) || 0));
-  const remaining = displayMode === "remaining";
+  // A product share stays the used percent. 13 points of the pool is not 87 left.
+  const remaining = displayMode === "remaining" && reading.share !== true;
   const value = Math.round(remaining ? 100 - raw : raw);
   const copy = {
     en: {
@@ -559,6 +616,7 @@ export function buildQuipPool(locale, ctx = {}) {
     last30dTokens = 0, last30dAvgPerDay = 0,
     streakDays = 0, activeDaysAllTime = 0,
     topModels = [],
+    unitSystem,
   } = ctx;
   const loc = normalizePetLocale(locale);
   if (isSyncing) return SYNCING_QUIPS[loc] || SYNCING_QUIPS.en;
@@ -585,7 +643,7 @@ export function buildQuipPool(locale, ctx = {}) {
 
   // === 7-day / 30-day rolling ===
   if (last7dTokens > 0) {
-    out.push(fillVars(stats.sevenDayTotal, { tokens: formatCompactTokens(last7dTokens) }));
+    out.push(fillVars(stats.sevenDayTotal, { tokens: formatCompactTokens(last7dTokens, { unitSystem }) }));
     if (last7dActiveDays > 0) {
       // macOS prepends the 🗓️ at the call site, not in the string.
       out.push("🗓️ " + fillVars(stats.activeDaysThisWeek, { n: last7dActiveDays }));
@@ -593,9 +651,9 @@ export function buildQuipPool(locale, ctx = {}) {
     }
   }
   if (last30dTokens > 0) {
-    out.push(fillVars(stats.thirtyDayTotal, { tokens: formatCompactTokens(last30dTokens) }));
+    out.push(fillVars(stats.thirtyDayTotal, { tokens: formatCompactTokens(last30dTokens, { unitSystem }) }));
     if (last30dAvgPerDay > 0) {
-      out.push(fillVars(stats.averagingPerDay, { tokens: formatCompactTokens(last30dAvgPerDay) }));
+      out.push(fillVars(stats.averagingPerDay, { tokens: formatCompactTokens(last30dAvgPerDay, { unitSystem }) }));
     }
   }
 

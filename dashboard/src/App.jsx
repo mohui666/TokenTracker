@@ -30,7 +30,6 @@ const CommandPalette = lazy(() =>
 const DashboardPage = lazy(() =>
   import("./pages/DashboardPage.jsx").then((m) => ({ default: m.DashboardPage })),
 );
-const ServiceStatusPage = lazy(() => import("./pages/ServiceStatusPage.jsx"));
 const AchievementsPage = lazy(() => import("./pages/AchievementsPage.jsx"));
 const LandingPage = lazy(() =>
   import("./pages/LandingPage.jsx").then((m) => ({ default: m.LandingPage })),
@@ -99,9 +98,8 @@ export default function App() {
   const isSessionsPath = normalizedPath === "/sessions";
   const isWidgetsPath = normalizedPath === "/widgets";
   const isPetPath = normalizedPath === "/pet-settings";
-  const isServiceStatusPath = normalizedPath === "/service-status";
   const isAchievementsPath = normalizedPath === "/achievements";
-  if (isLimitsPath || isSettingsPath || isSkillsPath || isSessionsPath || isWidgetsPath || isPetPath || isServiceStatusPath || isAchievementsPath) gate = "dashboard";
+  if (isLimitsPath || isSettingsPath || isSkillsPath || isSessionsPath || isWidgetsPath || isPetPath || isAchievementsPath) gate = "dashboard";
 
   let PageComponent = DashboardPage;
   if (isLimitsPath) {
@@ -116,8 +114,6 @@ export default function App() {
     PageComponent = WidgetsPage;
   } else if (isPetPath) {
     PageComponent = PetPage;
-  } else if (isServiceStatusPath) {
-    PageComponent = ServiceStatusPage;
   } else if (isAchievementsPath) {
     PageComponent = AchievementsPage;
   }
@@ -131,7 +127,6 @@ export default function App() {
     isSessionsPath ||
     isWidgetsPath ||
     isPetPath ||
-    isServiceStatusPath ||
     isAchievementsPath;
 
   let content = null;
@@ -150,7 +145,11 @@ export default function App() {
       />
     );
     if (showSidebar) {
-      content = <AppLayout>{pageNode}</AppLayout>;
+      content = (
+        <AppLayout>
+          {pageNode}
+        </AppLayout>
+      );
     } else {
       content = pageNode;
     }

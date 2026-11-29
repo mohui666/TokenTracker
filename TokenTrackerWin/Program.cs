@@ -2,7 +2,7 @@ namespace TokenTrackerWin;
 
 internal static class Program
 {
-    // Stable per-user mutex name so a second launch just exits.
+    // Stable per-user mutex name so subsequent launches reach the tray instance.
     private const string SingleInstanceMutexName = "TokenTracker.Windows.Tray.SingleInstance";
 
     [STAThread]
@@ -12,15 +12,18 @@ internal static class Program
 
         var launchedAtStartup = args.Any(a =>
             string.Equals(a, LaunchAtStartup.StartupArgument, StringComparison.OrdinalIgnoreCase));
+        var silentEffective = SilentStart.Enabled || launchedAtStartup;
         Diag.Log("program", $"Main argc={args.Length} startup={launchedAtStartup}");
 
         using var mutex = new Mutex(initiallyOwned: true, SingleInstanceMutexName, out var isNew);
         Diag.Log("program", $"mutex isNew={isNew}");
         if (!isNew)
         {
-            // Already running: a second copy must exit (single-instance app).
+            if (!launchedAtStartup) SingleInstance.TryForwardToPrimary(SingleInstance.ActivateMessage);
             return;
         }
+
+        ApplicationConfiguration.Initialize();
 
         // A WPF Application instance gives the (WPF) dashboard window its resource /
         // dispatcher context. We never call its Run(); the WinForms message pump below
@@ -56,17 +59,22 @@ internal static class Program
             Diag.Log("program", $"WPF dispatcher exception unhandled: {e.Exception}");
         };
 
-        ApplicationConfiguration.Initialize();
-        // Show the desktop pet on a normal launch (manual run or post-install), but stay
-        // quietly in the tray when Windows auto-starts us at login (the pet then
-        // restores only if it was open last exit). The dashboard no longer auto-opens —
-        // the pet is the visible presence.
-        var showPetOnLaunch = !launchedAtStartup;
-        var ctx = new TrayApplicationContext(showPetOnLaunch);
+        // Accept forwarded launches before tray initialization can block on I/O.
+        // The dispatcher runs these callbacks after trayContext is assigned and
+        // the WinForms message pump starts, so early launches are not discarded.
+        using var listenerCts = new CancellationTokenSource();
+        SingleInstance.StartListener(
+            () => wpfApp.Dispatcher.BeginInvoke(new Action(() => trayContext!.ActivateDashboard())),
+            listenerCts.Token);
+
+        var ctx = new TrayApplicationContext(showPetOnLaunch: !launchedAtStartup, silentEffective: silentEffective);
         trayContext = ctx;
+        if (!silentEffective)
+            wpfApp.Dispatcher.BeginInvoke(new Action(ctx.ActivateDashboard));
 
         Application.Run(ctx);
 
+        listenerCts.Cancel();
         GC.KeepAlive(mutex);
     }
 

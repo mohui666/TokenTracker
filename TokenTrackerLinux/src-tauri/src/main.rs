@@ -1,21 +1,141 @@
-use tokentracker_linux::{external, paths, server, tray};
+use tokentracker_linux::{desktop, external, local_export, paths, pet, server, tray, ui_zoom};
 
 use std::sync::Mutex;
 
 use once_cell::sync::Lazy;
-use server::TokenTrackerServer;
+use server::{DashboardBaseUrl, TokenTrackerServer};
 use tauri::{AppHandle, Manager, WebviewWindow, WindowEvent};
 
 static SERVER: Lazy<Mutex<Option<TokenTrackerServer>>> = Lazy::new(|| Mutex::new(None));
 
 const WEBKIT_DMABUF_ENV: &str = "WEBKIT_DISABLE_DMABUF_RENDERER";
 
+const LOCAL_EXPORT_BRIDGE: &str = r#"
+if (window === window.top && window.location.hostname === '127.0.0.1') {
+  window.__TOKENTRACKER_LOCAL_EXPORT__ = true;
+}
+"#;
+
+/// Dashboard zoom bridge, injected in place of Tauri's built-in zoom hotkeys.
+///
+/// The built-in script (`zoom-hotkey.js`) is inert on this client -- its
+/// `plugin:webview|set_webview_zoom` invoke is rejected by the ACL for the
+/// loopback dashboard, and it would forget the level on every launch anyway.
+/// `ui_zoom` documents both failure modes; this script routes the same gestures
+/// through the app's own `set_ui_zoom` command, which is granted to the
+/// dashboard origin and persists what it applies.
+///
+/// The starting level comes from Rust, so a machine that configured one gets it
+/// before the user touches anything. Every change re-reads the value the command
+/// returns, which keeps the clamping in one place instead of duplicating it here.
+fn ui_zoom_bridge(initial_zoom: f64) -> String {
+    format!(
+        r#"(() => {{
+  const STEP = {step};
+  const MIN = {min};
+  const MAX = {max};
+  const BASELINE = {baseline};
+  let zoom = BASELINE;
+  let revision = 0;
+  let sending = false;
+
+  const flush = async () => {{
+    if (sending) return;
+    sending = true;
+    try {{
+      while (true) {{
+        const sentRevision = revision;
+        try {{
+          const applied = await window.__TAURI_INTERNALS__
+            .invoke('set_ui_zoom', {{ value: zoom }});
+          if (sentRevision === revision && typeof applied === 'number' && Number.isFinite(applied)) {{
+            zoom = applied;
+          }}
+        }} catch (_) {{}}
+        if (sentRevision === revision) break;
+      }}
+    }} finally {{
+      sending = false;
+    }}
+  }};
+
+  const apply = (next) => {{
+    // Record intent before awaiting the host; coalesce bursts behind one write.
+    zoom = Math.round(Math.min(Math.max(next, MIN), MAX) * 10) / 10;
+    revision += 1;
+    void flush();
+  }};
+
+  window.addEventListener('keydown', (event) => {{
+    if (!event.ctrlKey) return;
+    if (event.key === '-') apply(zoom - STEP);
+    else if (event.key === '=' || event.key === '+') apply(zoom + STEP);
+    // Resets to the level this launch started at rather than to 100%: on a
+    // desktop configured for 150%, dropping back to 100% is the complaint.
+    else if (event.key === '0') apply(BASELINE);
+    else return;
+    event.preventDefault();
+  }});
+
+  // `passive: false` so Ctrl + wheel zooms instead of scrolling.
+  window.addEventListener('wheel', (event) => {{
+    if (!event.ctrlKey) return;
+    event.preventDefault();
+    if (!event.deltaY) return;
+    apply(event.deltaY < 0 ? zoom + STEP : zoom - STEP);
+  }}, {{ passive: false }});
+}})();"#,
+        step = ui_zoom::ZOOM_STEP,
+        min = ui_zoom::MIN_ZOOM,
+        max = ui_zoom::MAX_ZOOM,
+        baseline = initial_zoom,
+    )
+}
+
+/// The level this launch starts at: environment, then the stored level, then
+/// 100%. See [`ui_zoom::resolve_zoom`].
+fn initial_ui_zoom() -> f64 {
+    let from_env = std::env::var(ui_zoom::ZOOM_ENV).ok();
+    let stored = ui_zoom::default_zoom_path().and_then(|path| ui_zoom::load_zoom(&path));
+    ui_zoom::resolve_zoom(from_env.as_deref(), stored)
+}
+
+/// Apply a level to the dashboard webview.
+///
+/// Reported rather than swallowed: a zoom that silently does nothing is exactly
+/// the bug this replaces.
+fn apply_ui_zoom(window: &WebviewWindow, zoom: f64) {
+    if let Err(error) = window.set_zoom(zoom) {
+        eprintln!("[TokenTracker] failed to apply UI zoom {zoom}: {error}");
+    }
+}
+
+/// Apply and remember a zoom level, then report the level that was applied.
+///
+/// Returns the clamped value (not a `Result`) so the injected bridge can resync
+/// its local copy from the authoritative one. Failures are logged rather than
+/// raised: the webview keeps rendering at the previous level either way, and a
+/// stale preference file is not worth failing the gesture over.
+#[tauri::command]
+fn set_ui_zoom(window: WebviewWindow, value: f64) -> f64 {
+    let applied = ui_zoom::clamp_zoom(value);
+    apply_ui_zoom(&window, applied);
+
+    if let Some(path) = ui_zoom::default_zoom_path() {
+        if let Err(error) = ui_zoom::store_zoom(&path, applied) {
+            eprintln!("[TokenTracker] failed to store UI zoom: {error}");
+        }
+    }
+
+    applied
+}
+
 /// WebKitGTK renders through DMA-BUF by default. On a number of otherwise
-/// supported Wayland setups — most reliably NVIDIA proprietary driver — that
+/// supported Wayland setups — most reliably NVIDIA's proprietary driver — that
 /// path either paints a permanently blank webview or loses the Wayland
 /// connection outright, aborting with `Error 71 (Protocol error)` before the
 /// dashboard is ever shown. The abort skips `stop_server`, so the bundled Node
-/// server is orphaned on port 17680.
+/// server is orphaned on port 17680 and later launches lose OAuth sign-in.
 ///
 /// Defaults to the compatibility renderer while treating an explicit user value
 /// as authoritative, so `WEBKIT_DISABLE_DMABUF_RENDERER=0` can still opt back
@@ -51,6 +171,9 @@ where
 
 /// Surface a startup failure in the loading page instead of leaving the user
 /// with a window stuck on "Starting TokenTracker…".
+///
+/// Known boundary (spec §7): under Silent Start the window is hidden, so this
+/// failure surface is invisible too — accepted; the tray stays functional.
 fn report_startup_failure(app: &AppHandle, window: &WebviewWindow, error: &str) {
     eprintln!("[TokenTracker] {error}");
     // Serialize through serde_json so the message is a JS string literal and
@@ -74,7 +197,7 @@ fn report_startup_failure(app: &AppHandle, window: &WebviewWindow, error: &str) 
 /// mapped and the tray menu's "Open Dashboard" would silently do nothing,
 /// because `show_main_window` looks for a "main" window that does not exist
 /// yet.
-fn start_dashboard(app: AppHandle, window: WebviewWindow) {
+fn start_dashboard(app: AppHandle, window: WebviewWindow, zoom: f64) {
     // `resource_dir()` is authoritative for bundled builds (AppImage included);
     // `paths` falls back to the Arch prefix and the dev checkout.
     let resource_dir = app.path().resource_dir().ok();
@@ -89,6 +212,20 @@ fn start_dashboard(app: AppHandle, window: WebviewWindow) {
         };
 
     let dashboard_url = server.url().to_string();
+    let Some(export_url) = local_export::capability_url(&dashboard_url) else {
+        report_startup_failure(&app, &window, "invalid local export origin");
+        return;
+    };
+    let export_capability = tauri::ipc::CapabilityBuilder::new("local-usage-export")
+        .window("main")
+        .local(false)
+        .remote(export_url)
+        .permission("allow-save-local-usage-export");
+    if app.add_capability(export_capability).is_err() {
+        report_startup_failure(&app, &window, "local export permission unavailable");
+        return;
+    }
+    app.state::<DashboardBaseUrl>().store(dashboard_url.clone());
 
     if let Ok(mut guard) = SERVER.lock() {
         *guard = Some(server);
@@ -108,10 +245,21 @@ fn start_dashboard(app: AppHandle, window: WebviewWindow) {
         }
     };
 
+    let navigate_app = app.clone();
+    let navigate_window = window.clone();
     on_main_thread(&app, move || {
-        if let Err(error) = window.navigate(url) {
+        if let Err(error) = navigate_window.navigate(url) {
             eprintln!("[TokenTracker] failed to open the dashboard: {error}");
+            return;
         }
+        // The level belongs to the webview rather than to a document, but
+        // re-applying it after the navigation costs nothing and guarantees it is
+        // in force from the dashboard's first paint instead of only on the
+        // loading page.
+        apply_ui_zoom(&navigate_window, zoom);
+        // The pet page is served by the same server, so a pet left on at the
+        // last quit can only come back now.
+        pet::sync_pet(&navigate_app);
     });
 }
 
@@ -221,22 +369,53 @@ fn start_health_monitor() {
 fn main() {
     configure_webkit_runtime();
 
+    let initial_args: Vec<String> = std::env::args().collect();
+    let context = tauri::generate_context!();
+
+    // `--pet <url>` runs the floating pet in its own process (see pet.rs). Still
+    // single-threaded here, so setting GDK_BACKEND before GTK starts is sound.
+    if let Some(base_url) = pet::pet_process_url(&initial_args) {
+        pet::prefer_x11_backend();
+        pet::run_pet_process(base_url, context);
+        return;
+    }
+
     tauri::Builder::default()
+        .manage(DashboardBaseUrl::default())
+        .invoke_handler(tauri::generate_handler![
+            pet::pet_bridge,
+            local_export::save_cloud_usage_export,
+            set_ui_zoom
+        ])
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
             tray::show_main_window(app);
         }))
-        .setup(|app| {
+        .setup(move |app| {
+            app.manage(pet::PetState::load(pet::settings_path(app.handle())));
+            app.manage(pet::PetProcess::default());
+            pet::start_context_relay(app.handle().clone());
             tray::install(app)?;
+
+            // Resolved before the window exists so the loading page and the
+            // dashboard that replaces it both start at the same level.
+            let zoom = initial_ui_zoom();
 
             // Create the window up front so it paints `src/index.html` as a
             // loading screen and the tray menu has a "main" window to raise
-            // while the server is still coming up.
+            // while the server is still coming up. Under Silent Start the
+            // window is created hidden — it still loads and navigates in the
+            // background, so the first `show()` finds a warm dashboard.
+            let silent_start = tokentracker_linux::settings::silent_start();
             let window = tauri::WebviewWindowBuilder::new(
                 app,
                 "main",
                 tauri::WebviewUrl::App("index.html".into()),
             )
-            // `target="_blank"` links (provider status pages) belong in the system browser. WebKitGTK opens nothing
+            .initialization_script(LOCAL_EXPORT_BRIDGE)
+            .initialization_script(desktop::init_script())
+            .initialization_script(ui_zoom_bridge(zoom))
+            // `target="_blank"` links (provider status pages, leaderboard
+            // profiles) belong in the system browser. WebKitGTK opens nothing
             // at all unless this handler is installed.
             .on_new_window(|url, _features| {
                 external::open_in_browser(&url);
@@ -254,10 +433,17 @@ fn main() {
             .title("TokenTracker")
             .inner_size(1180.0, 820.0)
             .min_inner_size(960.0, 640.0)
+            // The app owns the zoom level: Tauri's built-in hotkeys cannot reach
+            // the loopback dashboard through the ACL, and they would not persist
+            // the level even if they could. See `ui_zoom`.
+            .zoom_hotkeys_enabled(false)
+            .visible(!silent_start)
             .build()?;
 
+            apply_ui_zoom(&window, zoom);
+
             let handle = app.handle().clone();
-            std::thread::spawn(move || start_dashboard(handle, window));
+            std::thread::spawn(move || start_dashboard(handle, window, zoom));
 
             Ok(())
         })
@@ -267,10 +453,14 @@ fn main() {
                 let _ = window.hide();
             }
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("failed to build TokenTracker Linux client")
-        .run(|_app, event| {
-            if matches!(event, tauri::RunEvent::ExitRequested { .. }) {
+        .run(|app, event| {
+            if matches!(
+                event,
+                tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
+            ) {
+                pet::stop_pet(app);
                 stop_server();
             }
         });

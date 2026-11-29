@@ -121,7 +121,19 @@ async function runLocalSyncCommand(extraEnv = {}, opts = {}) {
 // at require-time, so dev-server mocks still get LiteLLM-backed cost data.
 const __viteRequire = createRequire(import.meta.url);
 const __pricing = __viteRequire(path.resolve(REPO_ROOT, "src/lib/pricing"));
-const { getModelPricing, computeRowCost } = __pricing;
+const { getModelPricing, computeRowCost, computeRowTierCosts } = __pricing;
+
+// Speed-tier subset columns the real /usage-model-breakdown sums per model
+// (issue 886); the dev mock mirrors that shape so the dashboard tier UI gets
+// exercised in dev too.
+const SPEED_TIER_SUBSET_PREFIXES = ["priority_", "ultrafast_"];
+const SPEED_TIER_SUBSET_TOKEN_FIELDS = [
+  "input_tokens",
+  "cached_input_tokens",
+  "cache_creation_input_tokens",
+  "output_tokens",
+  "reasoning_output_tokens",
+];
 
 async function handleLocalApi(req, res, url) {
   // Honor the dashboard's tz / tz_offset_minutes params so hourly/daily
@@ -556,7 +568,7 @@ async function handleLocalApi(req, res, url) {
     const maxValue = allValues.length > 0 ? allValues[allValues.length - 1] : 0;
 
     // 根据最大值计算 level (0-4)
-    function calcLevel(value) {
+    const calcLevel = (value) => {
       if (value <= 0) return 0;
       if (maxValue === 0) return 1;
       const ratio = value / maxValue;
@@ -564,7 +576,7 @@ async function handleLocalApi(req, res, url) {
       if (ratio <= 0.5) return 2;
       if (ratio <= 0.75) return 3;
       return 4;
-    }
+    };
 
     while (cursor <= end) {
       const day = cursor.toISOString().slice(0, 10);
@@ -647,6 +659,15 @@ async function handleLocalApi(req, res, url) {
       modelAgg.totals.reasoning_output_tokens += row.reasoning_output_tokens || 0;
       modelAgg.totals.total_cost_usd = Number(modelAgg.totals.total_cost_usd || 0)
         + (Number(row.total_cost_usd) || 0);
+      const tierCosts = computeRowTierCosts(row);
+      modelAgg.totals.priority_cost_usd = Number(modelAgg.totals.priority_cost_usd || 0) + tierCosts.priority;
+      modelAgg.totals.ultrafast_cost_usd = Number(modelAgg.totals.ultrafast_cost_usd || 0) + tierCosts.ultrafast;
+      for (const prefix of SPEED_TIER_SUBSET_PREFIXES) {
+        for (const field of SPEED_TIER_SUBSET_TOKEN_FIELDS) {
+          const key = `${prefix}${field}`;
+          modelAgg.totals[key] = (modelAgg.totals[key] || 0) + (Number(row[key]) || 0);
+        }
+      }
     }
 
     // 转换为最终格式
@@ -657,7 +678,15 @@ async function handleLocalApi(req, res, url) {
           model: m.model,
           source: s.source,
         });
-        return { ...m, totals: { ...m.totals, total_cost_usd: cost.toFixed(6) } };
+        return {
+          ...m,
+          totals: {
+            ...m.totals,
+            total_cost_usd: cost.toFixed(6),
+            priority_cost_usd: Number(m.totals.priority_cost_usd || 0).toFixed(6),
+            ultrafast_cost_usd: Number(m.totals.ultrafast_cost_usd || 0).toFixed(6),
+          },
+        };
       }).sort((a, b) => b.totals.total_tokens - a.totals.total_tokens);
       const sourceCost = s.models.reduce((sum, m) => sum + Number(m.totals.total_cost_usd), 0);
       s.totals.total_cost_usd = sourceCost.toFixed(6);
@@ -865,7 +894,7 @@ function localDataApiPlugin() {
   };
 }
 
-export default defineConfig(({ mode }) => {
+export default defineConfig(({ mode, command }) => {
   const env = loadEnv(mode, ROOT_DIR, "VITE_");
   const fallbackVersion = loadAppVersion();
   const define = {};
@@ -874,7 +903,7 @@ export default defineConfig(({ mode }) => {
     define["import.meta.env.VITE_APP_VERSION"] = JSON.stringify(fallbackVersion);
   }
 
-  // Build inputs. The Windows tray app's floating-pet page (pet.html) is an
+  // Build inputs. The Windows and Linux apps' floating-pet page (pet.html) is an
   // OPT-IN extra entry, enabled only when TOKENTRACKER_BUILD_PET=1 (set by the
   // Windows build). Adding a rollup entry reshuffles shared chunks, so keeping it
   // off by default makes the macOS + web builds byte-identical to a no-pet build.
@@ -884,6 +913,7 @@ export default defineConfig(({ mode }) => {
   };
   if (process.env.TOKENTRACKER_BUILD_PET === "1") {
     rollupInput.pet = path.resolve(ROOT_DIR, "pet.html");
+    rollupInput.quota = path.resolve(ROOT_DIR, "quota.html");
   }
 
   return {

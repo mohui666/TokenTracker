@@ -9,6 +9,7 @@ internal sealed record TrayStrings(
     string CloseDashboard,
     string SyncNow,
     string LaunchAtLogin,
+    string SilentStart,
     string StarOnGitHub,
     string Quit,
     string ShowPet,
@@ -23,7 +24,8 @@ internal sealed record TrayStrings(
     string CharacterEmber,
     string SizeSmall,
     string SizeMedium,
-    string SizeLarge)
+    string SizeLarge,
+    string DesktopQuota)
 {
     public static TrayStrings For(string locale)
     {
@@ -38,6 +40,7 @@ internal sealed record TrayStrings(
                 "关闭仪表盘",
                 "立即同步",
                 "开机时启动",
+                "静默启动",
                 "在 GitHub 上 Star",
                 "退出",
                 "显示悬浮宠物",
@@ -52,7 +55,8 @@ internal sealed record TrayStrings(
                 "Ember",
                 "小",
                 "中",
-                "大"),
+                "大",
+                "桌面限额"),
             NativeLocalization.TraditionalChineseLocale => new(
                 "Microsoft JhengHei UI",
                 "今日",
@@ -62,6 +66,7 @@ internal sealed record TrayStrings(
                 "關閉儀表盤",
                 "立即同步",
                 "開機時啟動",
+                "Silent Start",
                 "在 GitHub 上 Star",
                 "退出",
                 "顯示懸浮寵物",
@@ -76,7 +81,8 @@ internal sealed record TrayStrings(
                 "Ember",
                 "小",
                 "中",
-                "大"),
+                "大",
+                "桌面限額"),
             NativeLocalization.JapaneseLocale => new(
                 "Yu Gothic UI",
                 "今日",
@@ -86,6 +92,7 @@ internal sealed record TrayStrings(
                 "ダッシュボードを閉じる",
                 "今すぐ同期",
                 "ログイン時に起動",
+                "Silent Start",
                 "GitHub で Star",
                 "終了",
                 "デスクトップペットを表示",
@@ -100,7 +107,8 @@ internal sealed record TrayStrings(
                 "Ember",
                 "小",
                 "中",
-                "大"),
+                "大",
+                "デスクトップ使用枠"),
             NativeLocalization.KoreanLocale => new(
                 "Malgun Gothic",
                 "오늘",
@@ -110,6 +118,7 @@ internal sealed record TrayStrings(
                 "대시보드 닫기",
                 "지금 동기화",
                 "로그인 시 실행",
+                "Silent Start",
                 "GitHub에서 Star",
                 "종료",
                 "데스크톱 펫 표시",
@@ -124,7 +133,8 @@ internal sealed record TrayStrings(
                 "Ember",
                 "작게",
                 "보통",
-                "크게"),
+                "크게",
+                "데스크톱 사용 한도"),
             _ => new(
                 "Segoe UI Variable Text",
                 "Today",
@@ -134,6 +144,7 @@ internal sealed record TrayStrings(
                 "Close Dashboard",
                 "Sync Now",
                 "Launch at Startup",
+                "Silent Start",
                 "Star on GitHub",
                 "Quit",
                 "Show Desktop Pet",
@@ -148,7 +159,8 @@ internal sealed record TrayStrings(
                 "Ember",
                 "Small",
                 "Medium",
-                "Large"),
+                "Large",
+                "Desktop quota"),
         };
     }
 }

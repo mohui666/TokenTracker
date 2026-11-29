@@ -111,5 +111,19 @@
   "share.card.annual.estimated_cost": "예상 비용",
   "share.card.annual.longest_streak": "최장 연속",
   "share.card.annual.days_count": "{{days}}일",
-  "share.card.annual.top_model": "인기 모델"
+  "share.card.annual.top_model": "인기 모델",
+  "limits.settings.bulk_visibility": "서비스 표시",
+  "limits.settings.enabled_count": "서비스 {{total}}개 중 {{enabled}}개 켜짐",
+  "limits.settings.enable_all": "모두 켜기",
+  "limits.settings.disable_all": "모두 끄기",
+  "leaderboard.column.total": "전체",
+  "leaderboard.column.kimi": "Kimi Code",
+  "limits.zcode.reset_bank.batch": "{{time}} ×{{count}}",
+  "limits.zcode.reset_bank.title": "한도 초기화",
+  "limits.zcode.reset_bank.count": "{{count}}회 사용 가능",
+  "limits.zcode.reset_bank.earliest": "가장 빠른 만료: {{time}}",
+  "limits.zcode.start_grants": "Start 플랜",
+  "limits.zcode.grant_amount": "남은 토큰 {{remaining}} / {{total}}",
+  "limits.zcode.other_region.title": "{{region}} · {{plan}}",
+  "limits.zcode.other_region.snapshot": "ZCode 로그 스냅샷, {{time}}"
 }

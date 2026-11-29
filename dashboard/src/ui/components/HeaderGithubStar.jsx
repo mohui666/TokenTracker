@@ -1,33 +1,10 @@
-import React, { useEffect, useState } from "react";
-import { shouldFetchGithubStars } from "../dashboard/util/should-fetch-github-stars.js";
+import React from "react";
 import { copy } from "../../lib/copy";
 
 /**
- * Dashboard / marketing header: single row — icon + Star + count (matches Shell header).
+ * Dashboard / marketing header: single row — icon and star link (matches Shell header).
  */
 export function HeaderGithubStar({ repo = "mohui666/TokenTracker" }) {
-  const [stars, setStars] = useState(null);
-
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-    const prefersReducedMotion =
-      typeof window.matchMedia === "function" &&
-      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    const screenshotCapture =
-      typeof document !== "undefined" &&
-      (document.documentElement?.classList.contains("screenshot-capture") ||
-        document.body?.classList.contains("screenshot-capture"));
-    if (!shouldFetchGithubStars({ prefersReducedMotion, screenshotCapture })) return;
-    fetch(`https://api.github.com/repos/${repo}`)
-      .then((res) => res.json())
-      .then((data) => {
-        if (data && typeof data.stargazers_count === "number") {
-          setStars(data.stargazers_count);
-        }
-      })
-      .catch(() => {});
-  }, [repo]);
-
   return (
     <a
       href={`https://github.com/${repo}`}
@@ -41,11 +18,7 @@ export function HeaderGithubStar({ repo = "mohui666/TokenTracker" }) {
       <span className="text-xs font-medium text-oai-gray-700 dark:text-oai-gray-300 whitespace-nowrap">
         {copy("shared.github.star")}
       </span>
-      {stars !== null && (
-        <span className="text-xs font-semibold text-oai-gray-900 dark:text-oai-white tabular-nums whitespace-nowrap">
-          {stars}
-        </span>
-      )}
+
     </a>
   );
 }

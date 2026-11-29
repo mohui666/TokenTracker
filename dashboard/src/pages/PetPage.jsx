@@ -10,7 +10,6 @@ import { refreshNativePetCatalog } from "../lib/native-bridge.js";
 import {
   importCodexPets,
   importPetPackage,
-  installPetFromUrl,
   listCodexImportable,
   removePet,
 } from "../lib/pets-api.js";
@@ -36,27 +35,6 @@ const CHARACTER_TINTS = {
 };
 
 /** Renders localized copy with the literal "codex-pets.net" turned into a link. */
-function ImportSubtitle() {
-  const text = copy("pet.import.subtitle");
-  const site = "codex-pets.net";
-  const index = text.indexOf(site);
-  if (index < 0) return text;
-  return (
-    <>
-      {text.slice(0, index)}
-      <a
-        href="https://codex-pets.net"
-        target="_blank"
-        rel="noreferrer"
-        className="underline decoration-oai-gray-400 underline-offset-2 transition-colors hover:text-oai-black dark:decoration-oai-gray-500 dark:hover:text-white"
-      >
-        {site}
-      </a>
-      {text.slice(index + site.length)}
-    </>
-  );
-}
-
 const PREVIEW_STATES = [
   { id: "idle-living", labelKey: "pet.state.calm" },
   { id: "working-thinking", labelKey: "pet.state.focus" },
@@ -347,7 +325,6 @@ function CodexImportModal({ pets: importable, busy, error, onImport, onClose }) 
 export function PetPage() {
   const { available, settings, setSetting } = usePetSettings();
   const { pets, loading: catalogLoading, available: catalogAvailable, refresh } = usePetCatalog();
-  const [importUrl, setImportUrl] = useState("");
   const [importError, setImportError] = useState("");
   const [importBusy, setImportBusy] = useState(false);
   // Codex pets available to reverse-import (read-only from the Codex app).
@@ -363,8 +340,6 @@ export function PetPage() {
   const nativeSettings = useNativeSettings();
   const menuBarPetActive = nativeSettings.settings?.menuBarIconStyle === "pet";
   const selectedPet = pets.find((pet) => pet.id === selectedCharacter) || pets[0];
-  // A long codex-pets.net download deserves live feedback, and failures must not
-  // read like successes — success confirms via toast, errors stay inline by the form.
   const importLine = importBusy
     ? { kind: "busy", text: copy("pet.import.busy") }
     : (importError ? { kind: "error", text: importError } : null);
@@ -518,35 +493,6 @@ export function PetPage() {
                       <Upload className="h-4 w-4 shrink-0 text-oai-gray-500" aria-hidden />
                       <h2 id="pet-import-title" className="text-sm font-semibold">{copy("pet.import.title")}</h2>
                     </div>
-                    <p className="mt-1 text-xs leading-relaxed text-oai-gray-500 dark:text-oai-gray-400">
-                      <ImportSubtitle />
-                    </p>
-                    <form
-                      className="mt-3 flex gap-2"
-                      onSubmit={(event) => {
-                        event.preventDefault();
-                        if (!importBusy && importUrl.trim()) runImport(() => installPetFromUrl(importUrl));
-                      }}
-                    >
-                      <label className="relative flex min-w-0 flex-1 items-center">
-                        <Link2 className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-oai-gray-400" aria-hidden />
-                        <input
-                          value={importUrl}
-                          onChange={(event) => setImportUrl(event.target.value)}
-                          aria-label={copy("pet.import.url_label")}
-                          placeholder="codex-pets.net/#/pets/…"
-                          className="h-9 w-full rounded-lg border border-oai-gray-200 bg-white pl-9 pr-3 text-xs outline-none focus:border-oai-brand-500 dark:border-oai-gray-700 dark:bg-oai-gray-950"
-                        />
-                      </label>
-                      <button
-                        type="submit"
-                        disabled={importBusy || !importUrl.trim()}
-                        className="flex h-9 shrink-0 items-center gap-1.5 rounded-lg bg-oai-black px-3.5 text-xs font-semibold text-white transition-colors disabled:bg-oai-gray-200 disabled:text-oai-gray-400 dark:bg-white dark:text-black dark:disabled:bg-oai-gray-800 dark:disabled:text-oai-gray-500"
-                      >
-                        {importBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden /> : null}
-                        {copy("pet.import.add")}
-                      </button>
-                    </form>
                     <div className={cn("mt-2 grid gap-2", hasCodexImportable ? "grid-cols-2" : "grid-cols-1")}>
                       {hasCodexImportable ? (
                         <button

@@ -5,6 +5,7 @@ const { test } = require("node:test");
 const pricing = require("../src/lib/pricing");
 const { lookupPricing } = require("../src/lib/pricing/matcher");
 const curated = require("../src/lib/pricing/curated-overrides.json");
+const { parseRolloutIncremental } = require("../src/lib/rollout");
 
 // Standard API-equivalent USD/MTok, verified 2026-09-07:
 // https://developers.openai.com/api/docs/models/gpt-6-astra

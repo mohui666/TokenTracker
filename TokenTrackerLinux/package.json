@@ -1,6 +1,6 @@
 {
   "name": "tokentracker-linux",
-  "version": "0.96.2",
+  "version": "1.5.35",
   "private": true,
   "type": "module",
   "scripts": {
@@ -14,7 +14,7 @@
     "prebuild": "node scripts/sync-tauri-icon.mjs"
   },
   "devDependencies": {
-    "@tauri-apps/cli": "^2.0.0",
+    "@tauri-apps/cli": "^2.11.4",
     "pngjs": "^7.0.0"
   }
 }

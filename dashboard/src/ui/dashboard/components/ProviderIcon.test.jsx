@@ -36,6 +36,14 @@ describe("ProviderIcon", () => {
     expect(icon).toHaveClass("dark:invert");
   });
 
+  it("renders Factory / Droid from the official factory.com mark", () => {
+    const { container } = render(<ProviderIcon provider="droid" size={20} />);
+    const icon = container.querySelector('img[src="/brand-logos/factory.svg"]');
+
+    expect(icon).not.toBeNull();
+    expect(icon).toHaveClass("dark:invert");
+  });
+
   it("keeps the theme-aware placeholder for unknown providers", () => {
     const { container } = render(<ProviderIcon provider="unknown-provider" />);
     const placeholder = container.querySelector("svg");
@@ -52,6 +60,42 @@ describe("ProviderIcon", () => {
     expect(icon).toHaveAttribute("height", "18");
     expect(icon?.querySelector("path")).not.toBeNull();
     expect(icon?.querySelector("circle")).toBeNull();
+  });
+
+  it("renders MiniMax Code with the MiniMax brand mark", () => {
+    const { container } = render(<ProviderIcon provider="minimax-code" size={18} />);
+    const icon = container.querySelector("svg");
+
+    expect(icon).toHaveAttribute("width", "18");
+    expect(icon?.querySelector("path")).not.toBeNull();
+    expect(icon?.querySelector("circle")).toBeNull();
+  });
+
+  it("renders DeepAI Code with the DeepAI mark instead of the placeholder", () => {
+    for (const provider of ["deepai", "DEEPAI", "deepai-code"]) {
+      const { container } = render(<ProviderIcon provider={provider} size={18} />);
+      const icon = container.querySelector("svg");
+
+      expect(icon).toHaveAttribute("width", "18");
+      expect(icon?.querySelector("path")).not.toBeNull();
+      expect(container.querySelector(".text-oai-gray-400")).toBeNull();
+    }
+  });
+
+  it("renders the buddy mascot for both WorkBuddy variants instead of the placeholder", () => {
+    // The international build reports its own source slug (`workbuddy-ai`),
+    // which the dashboard cards label WORKBUDDY-AI — it used to fall through
+    // to the dashed placeholder circle.
+    for (const provider of ["WORKBUDDY", "WORKBUDDY-AI", "workbuddy-ai"]) {
+      const { container } = render(<ProviderIcon provider={provider} size={15} />);
+      const icon = container.querySelector("svg");
+
+      expect(icon, `${provider} maps to the buddy mascot`).not.toBeNull();
+      expect(icon).toHaveAttribute("width", "15");
+      expect(icon?.querySelector("path")).not.toBeNull();
+      expect(icon?.querySelector("circle")).toBeNull();
+      expect(container.querySelector(".text-oai-gray-400")).toBeNull();
+    }
   });
 
   it("renders AStudio with its theme-aware brand assets", () => {
@@ -113,6 +157,19 @@ describe("ProviderIcon", () => {
       expect(container.querySelector('img[src="/brand-logos/deepseek.svg"]')).toBeNull();
       expect(icon?.querySelector('path[fill="currentColor"]')).not.toBeNull();
     }
+  });
+
+  it.each(["trae", "TRAE"])("renders the international TRAE mark for %s", (provider) => {
+    const { container } = render(<ProviderIcon provider={provider} size={20} className="shrink-0" />);
+    const icon = container.querySelector('img[src="/brand-logos/trae.svg"]');
+
+    expect(icon).toHaveAttribute("width", "20");
+    expect(icon).toHaveAttribute("height", "20");
+    expect(icon).toHaveClass("shrink-0");
+    expect(icon).toHaveAttribute("src", "/brand-logos/trae.svg");
+    expect(icon).toHaveAttribute("aria-hidden", "true");
+    expect(container.querySelector('svg[data-brand="trae-cn"]')).toBeNull();
+    expect(container.querySelector(".text-oai-gray-400")).toBeNull();
   });
 
   it("renders the compact TRAE CN mark instead of the unknown-provider placeholder", () => {

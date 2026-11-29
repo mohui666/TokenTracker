@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useLocation, useNavigationType } from "react-router-dom";
 import { useActivityHeatmap } from "../hooks/use-activity-heatmap.js";
 import { useDashboardCardOrder } from "../hooks/use-dashboard-card-order.js";
 import { useProjectUsageSummary } from "../hooks/use-project-usage-summary";
@@ -15,10 +16,10 @@ import { getDetailsSortColumns, sortDailyRows } from "../lib/daily";
 import { getRangeForPeriod } from "../lib/date-range";
 import { DETAILS_PAGE_SIZE, paginateRows, trimLeadingZeroMonths } from "../lib/details";
 import {
-  formatUsdCurrency,
   toDisplayNumber,
   toFiniteNumber,
 } from "../lib/format";
+import { formatSummaryCost } from "../lib/summary-cost";
 import { shouldShowInstallCard } from "../lib/install-status";
 import { getMockNow, isMockEnabled } from "../lib/mock-data";
 import { publishUsageLimitsPreloadState } from "../lib/dashboard-preload.js";
@@ -26,6 +27,7 @@ import { startLocalUsageAutoRefresh } from "../lib/local-usage-auto-refresh";
 import { buildDailyBreakdownRange, selectDailyBreakdownRows } from "../lib/daily-breakdown";
 import { buildFleetData, buildTopModels, resolveDisplayTokens } from "../lib/model-breakdown";
 import { safeWriteClipboard } from "../lib/safe-browser";
+import { isProductionHost } from "../lib/host-mode";
 import { isScreenshotModeEnabled } from "../lib/screenshot-mode";
 import {
   formatTimeZoneLabel,
@@ -39,6 +41,9 @@ import {
   invalidateSessionInsightsCache,
   triggerLocalSync,
 } from "../lib/api";
+import { LOCAL_USAGE_CHANGED_EVENT, localDeviceUsage, readLocalUsageDevices } from "../lib/local-usage-transfer";
+import { formatDeviceLabel } from "../lib/device-label";
+import { DeviceUsageCard } from "../ui/dashboard/components/DeviceUsageCard.jsx";
 import { ActivityHeatmap } from "../ui/dashboard/components/ActivityHeatmap.jsx";
 import { DashboardView } from "../ui/dashboard/views/DashboardView.jsx";
 import { ShareModal } from "../ui/share/ShareModal";
@@ -50,15 +55,13 @@ import {
 } from "../lib/dashboard-refresh";
 
 const PERIODS = ["day", "week", "month", "total", "custom"];
+let trendReturnEntry = null;
 const DETAILS_DATE_KEYS = new Set(["day", "hour", "month"]);
 const DETAILS_PAGED_PERIODS = new Set(["day", "total", "custom"]);
 
 // Default Overview card order — each column is dragged/persisted independently.
 const LEFT_CARD_ORDER_DEFAULTS = [
-  "islandOnboarding",
-  "macAppBanner",
   "statsPanel",
-  "widgetOnboarding",
   "installCopy",
   "activityHeatmap",
   "deviceUsage",
@@ -67,6 +70,8 @@ const LEFT_CARD_ORDER_DEFAULTS = [
   "sessionInsights",
 ];
 const RIGHT_CARD_ORDER_DEFAULTS = ["usageOverview", "dataDetails"];
+
+
 
 function hasUsageValue(value, level) {
   if (typeof level === "number" && level > 0) return true;
@@ -96,11 +101,6 @@ function getBillableTotal(row) {
 function getHeatmapValue(cell) {
   if (!cell) return null;
   return cell?.billable_total_tokens ?? cell?.value ?? cell?.total_tokens;
-}
-
-function isProductionHost(hostname) {
-  if (!hostname) return false;
-  return hostname === "www.tokentracker.cc" || hostname === "tokentracker.cc";
 }
 
 function isForceInstallEnabled() {
@@ -155,9 +155,12 @@ export function DashboardPage({ baseUrl, onMainContentVisible }) {
   const tzOffsetMinutes = useMemo(() => getBrowserTimeZoneOffsetMinutes(), []);
   const mockNow = useMemo(() => getMockNow(), []);
   const cacheKey = "default";
-  const [selectedPeriod, setSelectedPeriod] = useState("month");
-  const [customFrom, setCustomFrom] = useState(null);
-  const [customTo, setCustomTo] = useState(null);
+  const location = useLocation();
+  const navigationType = useNavigationType();
+  const [trendReturn] = useState(() => navigationType === "POP" && trendReturnEntry?.key === location.key ? trendReturnEntry : null);
+  const [selectedPeriod, setSelectedPeriod] = useState(trendReturn?.period ?? "month");
+  const [customFrom, setCustomFrom] = useState(trendReturn?.from ?? null);
+  const [customTo, setCustomTo] = useState(trendReturn?.to ?? null);
   const [customRangeOpen, setCustomRangeOpen] = useState(false);
   const period = screenshotMode ? "total" : selectedPeriod;
   const range = useMemo(() => {
@@ -172,6 +175,60 @@ export function DashboardPage({ baseUrl, onMainContentVisible }) {
   }, [mockNow, period, timeZone, tzOffsetMinutes, customFrom, customTo]);
   const from = range.from;
   const to = range.to;
+
+  const [devices, setDevices] = useState([]);
+  const [accountSources, setAccountSources] = useState([]);
+  const [localDevicesReady, setLocalDevicesReady] = useState(false);
+  const [selectedDevice, setSelectedDevice] = useState("");
+  const [localHistoryRevision, setLocalHistoryRevision] = useState(0);
+  const devicesRequest = useRef(0);
+  const refreshLocalDevices = useCallback(async () => {
+    if (!isLocalMode || mockEnabled || screenshotMode) return;
+    const request = ++devicesRequest.current;
+    try {
+      const data = await readLocalUsageDevices({ from, to, timeZone, tzOffsetMinutes });
+      if (request !== devicesRequest.current) return;
+      const nextDevices = data.devices || [];
+      setDevices(nextDevices);
+      setAccountSources(data.account_sources || []);
+      setSelectedDevice((id) => nextDevices.some((entry) => entry.id === id) ? id : "");
+      setLocalDevicesReady(true);
+    } catch {
+      if (request === devicesRequest.current) setLocalDevicesReady(false);
+    }
+  }, [from, isLocalMode, mockEnabled, screenshotMode, timeZone, to, tzOffsetMinutes]);
+  useEffect(() => {
+    void refreshLocalDevices();
+    const onHistoryChange = () => {
+      setLocalHistoryRevision((revision) => revision + 1);
+      void refreshLocalDevices();
+    };
+    window.addEventListener(LOCAL_USAGE_CHANGED_EVENT, onHistoryChange);
+    return () => {
+      devicesRequest.current += 1;
+      window.removeEventListener(LOCAL_USAGE_CHANGED_EVENT, onHistoryChange);
+    };
+  }, [refreshLocalDevices]);
+
+  const hasImportedHistory = devices.some((entry) => entry.imported_at);
+  const hasDeviceChoices = devices.length > 1;
+  const deviceOptions = hasDeviceChoices ? [
+    { value: "", label: copy("dashboard.device_filter.all") },
+    ...devices.map((entry) => ({
+      value: entry.id,
+      label: formatDeviceLabel(entry) || copy("dashboard.device_card.unnamed"),
+    })),
+  ] : [];
+  const deviceUsage = localDeviceUsage(devices, accountSources, selectedDevice);
+  const deviceUsageBlock = hasDeviceChoices ? (
+    <DeviceUsageCard
+      devices={deviceUsage.devices}
+      accountSources={deviceUsage.accountSources}
+      selectedDeviceId={selectedDevice}
+      onSelectDevice={setSelectedDevice}
+    />
+  ) : null;
+
 
   const timeZoneLabel = useMemo(
     () => formatTimeZoneLabel({ timeZone, offsetMinutes: tzOffsetMinutes }),
@@ -216,6 +273,8 @@ export function DashboardPage({ baseUrl, onMainContentVisible }) {
     refresh: refreshUsage,
   } = useUsageData({
     baseUrl,
+    deviceId: selectedDevice,
+    localHistoryRevision,
     from,
     to,
     includeDaily: period !== "total",
@@ -230,6 +289,8 @@ export function DashboardPage({ baseUrl, onMainContentVisible }) {
     refresh: refreshDailyBreakdown,
   } = useUsageData({
     baseUrl,
+    deviceId: selectedDevice,
+    localHistoryRevision,
     from: dailyBreakdownRange.from,
     to: dailyBreakdownRange.to,
     includeDaily: true,
@@ -248,6 +309,8 @@ export function DashboardPage({ baseUrl, onMainContentVisible }) {
     refresh: refreshModelBreakdown,
   } = useUsageModelBreakdown({
     baseUrl,
+    deviceId: selectedDevice,
+    localHistoryRevision,
     from,
     to,
     cacheKey,
@@ -285,6 +348,8 @@ export function DashboardPage({ baseUrl, onMainContentVisible }) {
     refresh: refreshTrend,
   } = useTrendData({
     baseUrl,
+    deviceId: selectedDevice,
+    localHistoryRevision,
     period,
     from,
     to,
@@ -304,11 +369,13 @@ export function DashboardPage({ baseUrl, onMainContentVisible }) {
     () => ({
       baseUrl,
       cacheKey,
+      deviceId: selectedDevice,
+      localHistoryRevision,
       timeZone: trendTimeZone,
       tzOffsetMinutes: trendTzOffsetMinutes,
       now: mockNow,
     }),
-    [baseUrl, cacheKey, trendTimeZone, trendTzOffsetMinutes, mockNow],
+    [baseUrl, cacheKey, localHistoryRevision, selectedDevice, trendTimeZone, trendTzOffsetMinutes, mockNow],
   );
 
   const {
@@ -318,6 +385,8 @@ export function DashboardPage({ baseUrl, onMainContentVisible }) {
     refresh: refreshHeatmap,
   } = useActivityHeatmap({
     baseUrl,
+    deviceId: selectedDevice,
+    localHistoryRevision,
     weeks: 52,
     cacheKey,
     timeZone,
@@ -436,6 +505,29 @@ export function DashboardPage({ baseUrl, onMainContentVisible }) {
   }, [daily, period, trendRows, useDailyTrend]);
   const trendFromForDisplay = useDailyTrend ? from : trendFrom;
   const trendToForDisplay = useDailyTrend ? to : trendTo;
+  const canDrillIntoSessions = isLocalMode && !mockEnabled && !screenshotMode &&
+    localDevicesReady && !selectedDevice && !hasImportedHistory;
+  const rememberTrendLocation = useCallback((event) => {
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+    const chart = event.currentTarget.closest("[data-trend-chart]");
+    trendReturnEntry = {
+      key: location.key, period: selectedPeriod, from: customFrom, to: customTo,
+      y: chart?.getBoundingClientRect().top ?? 0,
+    };
+  }, [location.key, selectedPeriod, customFrom, customTo]);
+
+  useEffect(() => {
+    if (!trendReturn || trendReturnEntry !== trendReturn || trendLoading || !trendRowsForDisplay?.length) return;
+    const frame = window.requestAnimationFrame(() => {
+      const chart = document.querySelector("[data-trend-chart]");
+      if (!chart) return;
+      const delta = chart.getBoundingClientRect().top - trendReturn.y;
+      const scroller = chart.closest("#app-main-content") ?? window;
+      if (delta) scroller.scrollBy({ top: delta, behavior: "instant" });
+      trendReturnEntry = null;
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [trendReturn, trendLoading, trendRowsForDisplay, canDrillIntoSessions]);
 
   function renderDetailCell(row, key) {
     if (row?.future) return "—";
@@ -597,10 +689,12 @@ export function DashboardPage({ baseUrl, onMainContentVisible }) {
         refreshModelBreakdown(),
         refreshProjectUsage(),
         refreshDailyBreakdown(),
+        refreshLocalDevices(),
       ]);
     });
   }, [
     refreshDailyBreakdown,
+    refreshLocalDevices,
     refreshHeatmap,
     refreshModelBreakdown,
     refreshProjectUsage,
@@ -892,8 +986,8 @@ export function DashboardPage({ baseUrl, onMainContentVisible }) {
   );
 
   const summaryCostValue = useMemo(
-    () => formatUsdCurrency(summary?.total_cost_usd, { currency, rate }),
-    [summary?.total_cost_usd, currency, rate],
+    () => formatSummaryCost(summary?.total_cost_usd, { modelBreakdown, currency, rate }),
+    [summary?.total_cost_usd, modelBreakdown, currency, rate],
   );
   const summaryConversationsValue = useMemo(
     () => summary?.conversation_count ?? null,
@@ -989,6 +1083,12 @@ export function DashboardPage({ baseUrl, onMainContentVisible }) {
     <>
     <DashboardView
       copy={copy}
+      deviceOptions={deviceOptions}
+      selectedDevice={selectedDevice}
+      onDeviceChange={setSelectedDevice}
+      deviceUsageBlock={deviceUsageBlock}
+      localHistoryOnly={Boolean(selectedDevice) || hasImportedHistory}
+      localHistoryRevision={localHistoryRevision}
       onOpenShare={openShareModal}
       screenshotMode={screenshotMode}
       identityDisplayName={identityDisplayName}
@@ -1013,6 +1113,7 @@ export function DashboardPage({ baseUrl, onMainContentVisible }) {
       trendFromForDisplay={trendFromForDisplay}
       trendToForDisplay={trendToForDisplay}
       trendZoomConfig={trendZoomConfig}
+      onSessionDrilldown={canDrillIntoSessions ? rememberTrendLocation : null}
       usageFrom={from}
       usageTo={to}
       period={period}

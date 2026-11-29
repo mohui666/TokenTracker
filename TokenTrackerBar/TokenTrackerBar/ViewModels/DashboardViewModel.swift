@@ -50,7 +50,7 @@ class DashboardViewModel: ObservableObject {
     @Published var heatmap: HeatmapResponse?
     @Published var modelBreakdown: ModelBreakdownResponse?
     @Published var projectUsage: ProjectUsageResponse?
-    @Published var usageLimits: UsageLimitsResponse? = UsageLimitsCache.load()
+    @Published var usageLimits: UsageLimitsResponse?
     @Published var subscriptions: [SubscriptionRecord] = []
 
     @Published var isLoading = false
@@ -81,6 +81,36 @@ class DashboardViewModel: ObservableObject {
     private var needsFullRefreshOnPopoverOpen = false
     private var summaryPublicationState = SummaryPublicationState()
     private let resetDetector = WeeklyLimitResetDetector()
+    /// Publication authority for usage-limits refreshes: only the newest
+    /// request may update the published record, disk cache, reset detection
+    /// and boundary scheduling; a Devin selection transition supersedes every
+    /// outstanding request.
+    private var limitsPublicationAuthority = UsageLimitsPublicationAuthority()
+    private var cancellables = Set<AnyCancellable>()
+    /// Last seen Devin provider-switch state — lets the settings observer react
+    /// only to Devin transitions even though `.nativeSettingsChanged` fires for
+    /// every preference change.
+    private var lastDevinSelection: Bool
+    /// Last seen visibility-gate key (#956) — the sorted ids the fetch gate is
+    /// currently scoped to, so the observer also reacts to any visibility
+    /// toggle that changes which providers the server may fetch.
+    private var lastHiddenProvidersKey: String
+
+    init() {
+        let selected = LimitsSettingsStore.shared.isVisible("devin")
+        lastDevinSelection = selected
+        lastHiddenProvidersKey = Self.fetchGateKey()
+        // A cache written while Devin was enabled must not reappear once the
+        // user switched it off — strip retained rows before first publish.
+        usageLimits = UsageLimitsCache.load()?.applyingDevinSelection(selected)
+        if let usageLimits, !selected {
+            UsageLimitsCache.save(usageLimits, devinSelected: false)
+        }
+        NotificationCenter.default.publisher(for: .nativeSettingsChanged)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.handleDevinSelectionChanged() }
+            .store(in: &cancellables)
+    }
 
     // MARK: - Computed Properties
 
@@ -156,13 +186,21 @@ class DashboardViewModel: ObservableObject {
 
         var errorCount = 0
         var firstError: String?
-        let totalFetches = 10
+        let totalFetches = 9
+        var summaryRequests: [String: Task<UsageSummaryFetchResult, Error>] = [:]
+        @MainActor func fetchSummary(from: String, to: String) async throws -> UsageSummaryFetchResult {
+            let key = "\(from)|\(to)"
+            if let existing = summaryRequests[key] { return try await existing.value }
+            let request = Task { try await APIClient.shared.fetchSummaryWithSource(from: from, to: to) }
+            summaryRequests[key] = request
+            return try await request.value
+        }
 
         await withTaskGroup(of: Void.self) { group in
             // Today summary (always today for summary cards)
             group.addTask { @MainActor in
                 do {
-                    let result = try await APIClient.shared.fetchSummaryWithSource(
+                    let result = try await fetchSummary(
                         from: rollingTo,
                         to: rollingTo
                     )
@@ -180,7 +218,7 @@ class DashboardViewModel: ObservableObject {
             // Period summary (for the selected period — drives chart/models)
             group.addTask { @MainActor in
                 do {
-                    self.summary = try await APIClient.shared.fetchSummary(from: range.from, to: range.to)
+                    self.summary = try await fetchSummary(from: range.from, to: range.to).summary
                 } catch {
                     errorCount += 1
                     if firstError == nil { firstError = error.localizedDescription }
@@ -189,7 +227,7 @@ class DashboardViewModel: ObservableObject {
             // Rolling summary (always 30-day for the rolling cards)
             group.addTask { @MainActor in
                 do {
-                    let result = try await APIClient.shared.fetchSummaryWithSource(
+                    let result = try await fetchSummary(
                         from: rollingFrom,
                         to: rollingTo
                     )
@@ -207,7 +245,7 @@ class DashboardViewModel: ObservableObject {
             // All-time total summary (matches dashboard "Total" range)
             group.addTask { @MainActor in
                 do {
-                    let result = try await APIClient.shared.fetchSummaryWithSource(
+                    let result = try await fetchSummary(
                         from: totalRange.from,
                         to: totalRange.to
                     )
@@ -351,43 +389,6 @@ class DashboardViewModel: ObservableObject {
     /// response cannot overwrite data fetched after the queue event.
     func refreshAfterQueueChange(menuBarSummaries summaries: MenuBarSummarySelection) async {
         await refreshAfterUsagePublication(.localQueue, menuBarSummaries: summaries)
-    }
-
-    /// Account summaries become authoritative only after this machine's queue
-    /// offset advances. This avoids re-reading an old cloud aggregate merely
-    /// because the local parser wrote its queue first.
-    func refreshAfterAccountUpload(menuBarSummaries summaries: MenuBarSummarySelection) async {
-        let relevantSummaries = isPopoverVisible ? .all : summaries
-        await waitForAccountCacheVisibility(for: relevantSummaries)
-        await refreshAfterUsagePublication(.accountUpload, menuBarSummaries: summaries)
-    }
-
-    private func waitForAccountCacheVisibility(
-        for summaries: MenuBarSummarySelection
-    ) async {
-        while !Task.isCancelled {
-            let slotDelay: TimeInterval = summaries.isEmpty
-                ? 0
-                : UsagePublicationPolicy.remainingAccountCacheDelay(
-                    state: summaryPublicationState,
-                    summaries: summaries,
-                    now: Date()
-                )
-            let latestAccountRead = await APIClient.shared.latestAccountSummaryReadCompletedAt
-            let globalDelay = UsagePublicationPolicy.remainingAccountCacheDelay(
-                latestReadCompletedAt: latestAccountRead,
-                now: Date()
-            )
-            let delay = max(slotDelay, globalDelay)
-            guard delay > 0 else { return }
-            do {
-                try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-            } catch {
-                return
-            }
-            // Re-evaluate after sleeping because another account read may have
-            // populated the edge cache while this publication was waiting.
-        }
     }
 
     private func refreshAfterUsagePublication(
@@ -741,6 +742,40 @@ class DashboardViewModel: ObservableObject {
     /// has stamped the new window by the time we ask.
     private static let resetBoundaryGrace: TimeInterval = 10
 
+    /// The ids the fetch gate (#956) is scoped to: every provider hidden in
+    /// Settings, minus Devin (which stays keyed off its own opt-in flag, as
+    /// on the dashboard). Sorted so the key is stable across recomputes.
+    private static func fetchGateHiddenProviders() -> [String] {
+        LimitsSettingsStore.allProviders
+            .filter { $0 != "devin" && !LimitsSettingsStore.shared.isVisible($0) }
+    }
+
+    private static func fetchGateKey() -> String {
+        fetchGateHiddenProviders().joined(separator: ",")
+    }
+
+    /// React to a provider-visibility change (same switches the dashboard
+    /// toggles, mirrored through `limitsPreferences`). Turning Devin off must
+    /// immediately remove retained rows from the published record and the
+    /// on-disk cache; any visibility change that alters the fetch gate
+    /// (#956) re-reads the server under the new selection.
+    private func handleDevinSelectionChanged() {
+        let selected = LimitsSettingsStore.shared.isVisible("devin")
+        let hiddenKey = Self.fetchGateKey()
+        guard selected != lastDevinSelection || hiddenKey != lastHiddenProvidersKey else { return }
+        lastDevinSelection = selected
+        lastHiddenProvidersKey = hiddenKey
+        limitsPublicationAuthority.invalidateForSelectionChange()
+        if let current = usageLimits {
+            let adjusted = current.applyingDevinSelection(selected)
+            if adjusted != current {
+                usageLimits = adjusted
+                UsageLimitsCache.save(adjusted, devinSelected: selected)
+            }
+        }
+        Task { await refreshUsageLimits() }
+    }
+
     /// Fetch usage limits, update the display record, and run reset detection.
     /// On failure retain the previous record (non-fatal, best-effort) so the
     /// popover/widget/menu stats keep showing the last known progress bars.
@@ -749,19 +784,37 @@ class DashboardViewModel: ObservableObject {
     /// all-error response); per-provider errors inside an otherwise-usable
     /// response are still respected by the view (those providers are hidden).
     private func refreshUsageLimits() async {
+        let issued = limitsPublicationAuthority.beginRequest()
         do {
-            let newLimits = try await APIClient.shared.fetchUsageLimits()
-            self.usageLimits = UsageLimitsResponse.displayRecord(
-                current: self.usageLimits,
-                incoming: newLimits
+            let selected = LimitsSettingsStore.shared.isVisible("devin")
+            // Visibility gate (#956): hidden providers are not fetched at all
+            // — the server skips their upstream calls and credential reads.
+            let fetched = try await APIClient.shared.fetchUsageLimits(
+                devinEnabled: selected,
+                hiddenProviders: Self.fetchGateHiddenProviders()
             )
-            UsageLimitsCache.save(newLimits)
+            // Only the newest request may publish. A response fetched under a
+            // superseded Devin selection is dropped here — before it can reach
+            // the display record, the disk cache or reset detection — and its
+            // Devin rows are still rewritten when the selection is now off.
+            guard let published = limitsPublicationAuthority.publish(
+                ticket: issued,
+                incoming: fetched,
+                devinSelected: LimitsSettingsStore.shared.isVisible("devin"),
+                current: self.usageLimits
+            ) else { return }
+            self.usageLimits = published
+            UsageLimitsCache.save(published, devinSelected: LimitsSettingsStore.shared.isVisible("devin"))
             self.detectLimitResets(in: self.usageLimits)
         } catch {
             // Non-fatal: usage limits are best-effort, don't replace the last good record.
             Self.logger.error("Usage limits refresh failed: \(error.localizedDescription, privacy: .public)")
         }
-        scheduleResetBoundaryRefresh(for: usageLimits)
+        // Reschedule only from the authoritative completion — a superseded
+        // request leaves boundary scheduling to its replacement.
+        if limitsPublicationAuthority.isCurrent(issued) {
+            scheduleResetBoundaryRefresh(for: usageLimits)
+        }
     }
 
     private func refreshSubscriptions() async {

@@ -53,11 +53,6 @@ final class NativeBridge {
             .sink { [weak self] _ in self?.pushSettings() }
             .store(in: &cancellables)
 
-        NotificationCenter.default.publisher(for: .updateCheckerStatusDidChange)
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in self?.pushSettings() }
-            .store(in: &cancellables)
-
         // Mirror local limits preference changes (e.g. toggled in the
         // menu-bar popover) so the embedded dashboard reflects them without a
         // page reload.
@@ -81,6 +76,36 @@ final class NativeBridge {
     }
 
     // MARK: - Message dispatch
+
+    func saveLocalUsageExport(message: [String: Any], source: WKWebView, permitted: Bool) {
+        let requestID = (message["requestId"] as? String) ?? ""
+        guard UUID(uuidString: requestID) != nil else { return }
+        var result: [String: Any] = ["requestId": requestID, "saved": false]
+        do {
+            guard permitted else {
+                result["errorCode"] = "forbidden_source"
+                postLocalExportResult(result, to: source)
+                return
+            }
+            let export = try LocalUsageExport(message: message)
+            let directory = try FileManager.default.url(for: .downloadsDirectory, in: .userDomainMask,
+                                                        appropriateFor: nil, create: true)
+            result["filename"] = try export.save(in: directory)
+            result["saved"] = true
+        } catch let failure as LocalUsageExport.Failure {
+            result["errorCode"] = failure.rawValue
+        } catch {
+            result["errorCode"] = "save_failed"
+        }
+        postLocalExportResult(result, to: source)
+    }
+
+    private func postLocalExportResult(_ result: [String: Any], to source: WKWebView) {
+        guard let bytes = try? JSONSerialization.data(withJSONObject: result),
+              let json = String(data: bytes, encoding: .utf8) else { return }
+        source.evaluateJavaScript("window.dispatchEvent(new CustomEvent('tokentracker:local-export-result', {detail: \(json)}));",
+                                  completionHandler: nil)
+    }
 
     func handle(message: Any) {
         guard let dict = message as? [String: Any],
@@ -235,17 +260,15 @@ final class NativeBridge {
             "animatedIcon": MenuBarIconStyle.current() != .static,
             "toastOnReset": WeeklyLimitResetDetector.toastEnabled(),
             "confettiOnReset": WeeklyLimitResetDetector.confettiEnabled(),
-            "autoUpdateEnabled": UpdateChecker.shared.autoUpdateEnabled,
             "launchAtLogin": launchAtLoginValue,
             "launchAtLoginSupported": launchAtLoginSupported,
+            "launchSilently": UserDefaults.standard.bool(forKey: StatusBarController.launchSilentlyKey),
             "dynamicIslandEnabled": UserDefaults.standard.bool(forKey: DynamicIslandController.enabledDefaultsKey),
             "hideMenuBarIcon": UserDefaults.standard.bool(forKey: StatusBarController.hideMenuBarIconKey),
             // macOS-only feature flag: the Windows bridge never sends this, so
             // the dashboard can gate the Labs toggle on its presence.
             "dynamicIslandSupported": true,
-            "version": UpdateChecker.shared.currentVersion(),
-            "updateStatus": UpdateChecker.shared.statusText ?? NSNull(),
-            "updateBusy": UpdateChecker.shared.isBusy,
+            "version": Constants.appVersion,
             "isSyncing": viewModel?.isSyncing ?? false,
             "locale": NativeLocalization.currentPreference,
             "currency": UserDefaults.standard.string(forKey: "MenuBarCurrency") ?? "USD",
@@ -313,14 +336,16 @@ final class NativeBridge {
                 UserDefaults.standard.set(bool, forKey: WeeklyLimitResetDetector.confettiEnabledKey)
                 NotificationCenter.default.post(name: .nativeSettingsChanged, object: nil)
             }
-        case "autoUpdateEnabled":
-            if let bool = value as? Bool {
-                UpdateChecker.shared.autoUpdateEnabled = bool
-                NotificationCenter.default.post(name: .nativeSettingsChanged, object: nil)
-            }
         case "launchAtLogin":
             if let bool = value as? Bool {
                 setLaunchAtLogin(bool)
+            }
+        case "launchSilently":
+            // No .nativeSettingsChanged post: nothing live depends on this flag
+            // (the menu rebuilds on open, launch reads it once) — the trailing
+            // pushSettings() echo updates the panel, matching launchAtLogin.
+            if let bool = value as? Bool {
+                StatusBarController.setSilentStart(bool)
             }
         case "dynamicIslandEnabled":
             if let bool = value as? Bool {
@@ -358,6 +383,11 @@ final class NativeBridge {
                 UserDefaults.standard.set(str, forKey: "MenuBarCurrency")
                 NotificationCenter.default.post(name: .nativeSettingsChanged, object: nil)
                 WidgetCenter.shared.reloadAllTimelines()
+            }
+        case "tokenUnitSystem":
+            if let str = value as? String {
+                UserDefaults.standard.set(str, forKey: TokenFormatter.unitSystemDefaultsKey)
+                NotificationCenter.default.post(name: .nativeSettingsChanged, object: nil)
             }
         case "currencySymbol":
             if let str = value as? String, !str.isEmpty {
@@ -452,12 +482,6 @@ final class NativeBridge {
         case "syncNow":
             if let viewModel {
                 Task { await viewModel.triggerSync() }
-            }
-        case "checkForUpdates":
-            UpdateChecker.shared.check(silent: false)
-            // UpdateChecker mutates statusText synchronously; push a follow-up snapshot
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
-                self?.pushSettings()
             }
         case "openAbout":
             if let url = URL(string: "https://github.com/mohui666/TokenTracker") {

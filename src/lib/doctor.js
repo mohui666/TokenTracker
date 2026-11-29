@@ -194,6 +194,19 @@ async function checkCliEntrypoint(cliPath) {
 
 function buildDiagnosticsChecks(diagnostics) {
   const checks = [];
+  const traeCn = diagnostics?.trae_cn;
+  if (traeCn) {
+    const { TRAE_CN_AUTH_HELP } = require("./trae-cn-config");
+    checks.push({
+      id: "trae_cn.auth",
+      status: !traeCn.usage_opt_in || traeCn.auth === "readable" ? "ok" : "warn",
+      detail: !traeCn.usage_opt_in
+        ? "usage sync off (TOKENTRACKER_TRAE_CN_USAGE=1 opts in); auth not read; no TRAE request made"
+        : `local auth ${traeCn.auth}; API access not checked (${traeCn.storage_path || "storage.json not found"}). ${TRAE_CN_AUTH_HELP}`,
+      critical: false,
+      meta: traeCn,
+    });
+  }
   const notify = diagnostics?.notify || {};
   const notifyConfigured = Boolean(
     notify.codex_notify_configured ||
@@ -226,6 +239,36 @@ function buildDiagnosticsChecks(diagnostics) {
       critical: false,
       meta: { wsl_mode: kiro.wsl_mode, wsl_installs: kiro.wsl_installs || null },
     });
+  }
+
+  // Extra scan roots (#657): surface CODEX_HOME / CLAUDE_CONFIG_DIR / config
+  // roots in the human-readable report and warn when a configured root is not
+  // on disk — a silently missing root is the difference between "no usage"
+  // and "not scanned". Installs without extras get no additional line.
+  const scanRoots = diagnostics?.scan_roots;
+  if (scanRoots && typeof scanRoots === "object") {
+    const extras = [];
+    for (const provider of ["codex", "claude"]) {
+      for (const entry of Array.isArray(scanRoots[provider]) ? scanRoots[provider] : []) {
+        if (!entry || entry.origin === "native") continue;
+        extras.push({ provider, ...entry });
+      }
+    }
+    if (extras.length > 0) {
+      const missing = extras.filter((entry) => !entry.exists);
+      const describe = (list) => list
+        .map((entry) => `${entry.provider} ${entry.path}${entry.error ? ` (unreadable: ${entry.error})` : ""}`)
+        .join(", ");
+      checks.push({
+        id: "scan_roots.extra",
+        status: missing.length > 0 ? "warn" : "ok",
+        detail: missing.length > 0
+          ? `${missing.length} of ${extras.length} extra scan root(s) unavailable: ${describe(missing)}`
+          : `${extras.length} extra scan root(s) present: ${describe(extras)}`,
+        critical: false,
+        meta: { roots: extras },
+      });
+    }
   }
 
   return checks;

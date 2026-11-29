@@ -1,7 +1,7 @@
 {
   "name": "tokentracker-cli",
-  "version": "0.96.2",
-  "description": "Local-first AI coding token usage and cost tracker for 37 tools, with a dashboard, desktop pet, widgets, achievements, and native macOS/Windows apps.",
+  "version": "1.5.35",
+  "description": "Local-first AI coding token usage and cost tracker for 48 tools, with a dashboard, desktop pet, widgets, achievements, and native macOS/Windows apps.",
   "main": "src/cli.js",
   "bin": {
     "tokentracker-cli": "bin/tracker.js",
@@ -14,6 +14,7 @@
     "src/",
     "dashboard/dist/",
     "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
     "README.md"
   ],
   "type": "commonjs",
@@ -25,7 +26,7 @@
     "copy:pull": "node scripts/copy-sync.cjs pull",
     "copy:push": "node scripts/copy-sync.cjs push",
     "dashboard:build": "npm --prefix dashboard run build",
-    "linux:bundle": "npm run dashboard:build && npm --prefix TokenTrackerLinux run bundle:node",
+    "linux:bundle": "TOKENTRACKER_BUILD_PET=1 npm run dashboard:build && npm --prefix TokenTrackerLinux run bundle:node",
     "linux:build": "npm run linux:bundle && npm --prefix TokenTrackerLinux run build",
     "linux:package:local": "npm --prefix TokenTrackerLinux run package:local",
     "dashboard:dev": "npm --prefix dashboard run dev",
@@ -50,14 +51,17 @@
     "version": "node scripts/sync-versions.cjs && git add TokenTrackerBar/project.yml TokenTrackerWin/TokenTrackerWin.csproj TokenTrackerLinux/package.json TokenTrackerLinux/package-lock.json TokenTrackerLinux/src-tauri/Cargo.toml TokenTrackerLinux/src-tauri/Cargo.lock TokenTrackerLinux/src-tauri/tauri.conf.json TokenTrackerLinux/packaging/arch/tokentracker-linux/PKGBUILD"
   },
   "dependencies": {
+    "@journeyapps/wa-sqlite": "2.0.10",
     "@mongodb-js/zstd": "^2.0.1",
-    "undici": "^8.7.0",
+    "smol-toml": "^1.9.0",
+    "undici": "8.13.1",
     "yauzl": "^3.4.0"
   },
   "devDependencies": {
-    "@sourcegraph/scip-typescript": "^0.4.0",
+    "@sourcegraph/scip-typescript": "^0.6.0",
     "esbuild": "0.28.2",
-    "pngjs": "^7.0.0"
+    "pngjs": "^7.0.0",
+    "sql.js": "1.15.2"
   },
   "repository": {
     "type": "git",

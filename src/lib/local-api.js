@@ -1,8 +1,14 @@
+const { normalizeCostCoverage } = require("./cost-provenance");
+const { hasUnknownBackendCost } = require("./claude-backend");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const zlib = require("node:zlib");
+const { promisify } = require("node:util");
 const { spawn } = require("node:child_process");
 const crypto = require("node:crypto");
+const { setImmediate: yieldToRequests } = require("node:timers/promises");
+const { createAsyncQueueReader } = require("./async-queue-reader");
 const {
   filterRowsByUsageScope,
   getSourceScope,
@@ -10,8 +16,11 @@ const {
   normalizeUsageScope,
 } = require("./source-metadata");
 const { getOrCreateMachineId, computeStableMachineId } = require("./machine-id");
+const { t3QuotaSourceConfig, isT3QuotaAuthorized, buildT3QuotaResponse } = require("./t3-quota-source");
+const { negotiateEncoding } = require("./accept-encoding");
+const { createLocalUsageTransfer, MAX_BYTES: LOCAL_USAGE_MAX_BYTES } = require("./local-usage-transfer");
 
-const SYNC_TIMEOUT_MS = 120_000;
+const SYNC_RESPONSE_WAIT_MS = 120_000;
 const TRACKER_BIN = path.resolve(__dirname, "../../bin/tracker.js");
 const MAX_DEVICE_NAME_LENGTH = 128;
 
@@ -27,6 +36,132 @@ function getSystemDeviceName() {
   }
 }
 
+// The sessions endpoint serializes ~9MB of row data. Building it twice in a
+// row is pure duplicate work when the sidecar and pricing revision have not
+// changed; keep the exact JSON bytes keyed by both. A short TTL also covers
+// new source session files without requiring a sidecar rebuild; sync's
+// writeAtomic() replaces the sidecar and invalidates immediately. Force-refresh
+// requests bypass reads but still refresh the cache.
+// Keyed by sidecar signature + pricing revision + query, so one entry per
+// (include_buckets, range) variant the dashboard has open. Keep a few variants
+// but bound the total bytes: the bucket-less summary is ~2.9MB raw while the
+// full legacy variant is ~9MB.
+const SESSIONS_RESPONSE_CACHE_MAX = 8;
+const SESSIONS_RESPONSE_CACHE_MAX_BYTES = 32 * 1024 * 1024;
+const SESSIONS_RESPONSE_CACHE_TTL_MS = 60 * 1000;
+const sessionsResponseCache = new Map();
+
+function sessionsResponseCacheKey({ sidecarPath, from, to, limit, includeBuckets, includeModelDetail, timeZone, offsetMinutes }) {
+  try {
+    const stat = fs.statSync(sidecarPath);
+    return [
+      sidecarPath,
+      stat.dev,
+      stat.ino,
+      stat.size,
+      stat.mtimeMs,
+      stat.ctimeMs,
+      getPricingRevision(),
+      from,
+      to,
+      limit,
+      includeBuckets ? 1 : 0,
+      includeModelDetail ? 1 : 0,
+      timeZone || "",
+      Number.isFinite(offsetMinutes) ? offsetMinutes : "",
+    ].join("\0");
+  } catch {
+    return null;
+  }
+}
+
+function sessionsResponseCacheBytes() {
+  let total = 0;
+  for (const entry of sessionsResponseCache.values()) {
+    total += entry.raw.length + (entry.gzip?.length || 0) + (entry.br?.length || 0);
+  }
+  return total;
+}
+
+function rememberSessionsResponse(key, body) {
+  const entry = { raw: body, gzip: null, br: null, expiresAt: Date.now() + SESSIONS_RESPONSE_CACHE_TTL_MS };
+  if (!key) return entry;
+  // Re-inserting moves the entry to the end, so eviction stays least-recently-used.
+  sessionsResponseCache.delete(key);
+  sessionsResponseCache.set(key, entry);
+  while (sessionsResponseCache.size > SESSIONS_RESPONSE_CACHE_MAX
+    || (sessionsResponseCache.size > 1 && sessionsResponseCacheBytes() > SESSIONS_RESPONSE_CACHE_MAX_BYTES)) {
+    sessionsResponseCache.delete(sessionsResponseCache.keys().next().value);
+  }
+  return entry;
+}
+
+function getCachedSessionsResponse(key) {
+  const entry = sessionsResponseCache.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    sessionsResponseCache.delete(key);
+    return null;
+  }
+  return entry;
+}
+
+const gzipAsync = promisify(zlib.gzip);
+const brotliCompressAsync = promisify(zlib.brotliCompress);
+
+async function sendSessionsResponse(req, res, entry) {
+  const { encoding: accepted, identityAllowed } = negotiateEncoding(req.headers["accept-encoding"]);
+  const notAcceptable = () => {
+    const message = "Not Acceptable";
+    res.writeHead(406, {
+      "Content-Type": "text/plain; charset=utf-8",
+      "Content-Length": Buffer.byteLength(message),
+      "Cache-Control": "no-store",
+      "Vary": "Accept-Encoding",
+    });
+    res.end(message);
+  };
+  if (!accepted && !identityAllowed) {
+    notAcceptable();
+    return;
+  }
+  let body = entry.raw;
+  let encoding = null;
+  if (entry.raw.length > 32 * 1024 && accepted === "br") {
+    try {
+      entry.br ||= brotliCompressAsync(entry.raw, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 } });
+      body = await entry.br;
+      encoding = "br";
+    } catch (error) {
+      entry.br = null;
+      console.warn("[local-api] sessions brotli failed, serving identity:", error?.message || error);
+    }
+  } else if (entry.raw.length > 32 * 1024 && accepted === "gzip") {
+    try {
+      entry.gzip ||= gzipAsync(entry.raw);
+      body = await entry.gzip;
+      encoding = "gzip";
+    } catch (error) {
+      entry.gzip = null;
+      console.warn("[local-api] sessions gzip failed, serving identity:", error?.message || error);
+    }
+  }
+  if (!encoding && !identityAllowed) {
+    notAcceptable();
+    return;
+  }
+  const headers = {
+    "Content-Type": "application/json",
+    "Content-Length": body.length,
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Vary": "Accept-Encoding",
+  };
+  if (encoding) headers["Content-Encoding"] = encoding;
+  res.writeHead(200, headers);
+  res.end(body);
+}
+
 // ---------------------------------------------------------------------------
 // Per-model pricing — delegated to src/lib/pricing/
 //   - CURATED overrides (kiro-*, hy3-*, composer-*, kimi-for-coding, etc.)
@@ -38,8 +173,12 @@ const {
   MODEL_PRICING,
   getModelPricing,
   computeRowCost,
+  computeRowTierCosts,
   ensurePricingLoaded,
+  refreshPricing,
+  getPricingHealth,
   getPricingRevision,
+  getModelPricingInfo,
 } = require("./pricing");
 
 const {
@@ -72,14 +211,27 @@ const CLAUDE_MEM_OBSERVER_PROJECT_KEY = deriveProjectKeyFromRef(
   CLAUDE_MEM_OBSERVER_PROJECT_REF,
 );
 const PROJECT_USAGE_MAX_ENTRIES = 10;
+
+// Speed-tier subset columns surfaced by /usage-model-breakdown (issue 886):
+// the Codex parser persists these on queue rows as annotations of the base
+// columns ("how much of this row came from Fast/Ultrafast requests"), so the
+// model breakdown can sum them per model without re-adding volume.
+const SPEED_TIER_SUBSET_PREFIXES = ["priority_", "ultrafast_"];
+const SPEED_TIER_SUBSET_TOKEN_FIELDS = [
+  "input_tokens",
+  "cached_input_tokens",
+  "cache_creation_input_tokens",
+  "output_tokens",
+  "reasoning_output_tokens",
+];
 const MAX_TIME_ZONE_CACHE_ENTRIES = 16;
+const AGGREGATION_BATCH_ROWS = 256;
 
 // The native dashboard fans one refresh out across several local endpoints.
 // Keep one immutable, deduped view of the current queue so those endpoints do
 // not all read and JSON.parse the same append-only file. A file identity +
 // nanosecond timestamp signature invalidates the cache immediately on append,
 // in-place rewrite, or atomic replacement.
-let queueDataCache = null;
 const dailyAggregationCache = new WeakMap();
 const zonedPartsFormatters = new Map();
 
@@ -89,11 +241,6 @@ function boundedCacheSet(cache, key, value, maxEntries) {
   while (cache.size > maxEntries) {
     cache.delete(cache.keys().next().value);
   }
-}
-
-function queueFileSignature(queuePath) {
-  const stat = fs.statSync(queuePath, { bigint: true });
-  return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
 }
 
 function timeZoneContextKey({ timeZone, offsetMinutes } = {}) {
@@ -106,7 +253,7 @@ function timeZoneContextKey({ timeZone, offsetMinutes } = {}) {
 // key ONCE (rowDayKey constructs an Intl.DateTimeFormat per call — the
 // dominant per-row cost) and reuse it for both the range check and any
 // day bucketing.
-function readProjectUsageContext(qp, url) {
+async function readProjectUsageContext(qp, url) {
   const from = url.searchParams.get("from") || "";
   const to = url.searchParams.get("to") || "";
   const timeZoneContext = getTimeZoneContext(url);
@@ -117,7 +264,7 @@ function readProjectUsageContext(qp, url) {
     return (!from || day >= from) && (!to || day <= to);
   };
   const projectQueuePath = path.join(path.dirname(qp), "project.queue.jsonl");
-  const projectRows = readProjectQueueData(projectQueuePath).filter(
+  const projectRows = (await readProjectQueueData(projectQueuePath)).filter(
     (row) => row.project_key !== CLAUDE_MEM_OBSERVER_PROJECT_KEY,
   );
   return { from, to, timeZoneContext, hasRange, dayInRange, projectRows };
@@ -126,57 +273,15 @@ function readProjectUsageContext(qp, url) {
 // Same signature-based caching as readQueueData: the project-usage endpoints
 // all fan out from one dashboard refresh, so without this every request
 // re-read and re-parsed the whole append-only project queue.
-let projectQueueDataCache = null;
-
-function readProjectQueueData(projectQueuePath) {
-  let signature;
-  try {
-    signature = queueFileSignature(projectQueuePath);
-  } catch (e) {
-    if (projectQueueDataCache?.queuePath === projectQueuePath) {
-      projectQueueDataCache = null;
-    }
-    if (e?.code !== "ENOENT") {
-      console.error("[LocalAPI] readProjectQueueData: failed to stat:", e?.message || e);
-    }
-    return [];
-  }
-
-  if (
-    projectQueueDataCache?.queuePath === projectQueuePath &&
-    projectQueueDataCache.signature === signature
-  ) {
-    return projectQueueDataCache.rows;
-  }
-
-  let raw;
-  try {
-    raw = fs.readFileSync(projectQueuePath, "utf8");
-  } catch (e) {
-    if (e?.code !== "ENOENT") {
-      console.error("[LocalAPI] readProjectQueueData: failed to read:", e?.message || e);
-    }
-    return [];
-  }
-  const lines = raw.split("\n").filter((l) => l.trim());
-  const seen = new Map();
-  for (const line of lines) {
-    try {
-      const row = JSON.parse(line);
-      const key = `${row.project_key || ""}|${row.source || ""}|${row.hour_start || ""}`;
-      // Same legacy-row corrections as the main queue (codex inclusive-input,
-      // cursor billable=0) so both read paths report identical numbers.
-      seen.set(key, normalizeQueueRow(row));
-    } catch {
-      // skip malformed
-    }
-  }
-  // Callers treat the result as read-only (sortByHour copies before sorting),
-  // so the cached array can be shared across requests.
-  const rows = Array.from(seen.values());
-  projectQueueDataCache = { queuePath: projectQueuePath, signature, rows };
-  return rows;
-}
+const readProjectQueueData = createAsyncQueueReader({
+  label: "readProjectQueueData",
+  parseRow(row) {
+    return {
+      key: `${row.project_key || ""}|${row.source || ""}|${row.hour_start || ""}`,
+      row: normalizeQueueRow(row),
+    };
+  },
+});
 
 function isLegacyInclusiveCodexRow(row) {
   if (!row || (row.source !== "codex" && row.source !== "every-code")) return false;
@@ -225,136 +330,16 @@ function normalizeQueueRow(row) {
   return normalized;
 }
 
-function readQueueData(queuePath) {
-  let stat;
-  try {
-    stat = fs.statSync(queuePath, { bigint: true });
-  } catch (e) {
-    if (queueDataCache?.queuePath === queuePath) queueDataCache = null;
-    if (e?.code !== "ENOENT") {
-      console.error("[LocalAPI] readQueueData: failed to stat queue:", e?.message || e);
-    }
-    return [];
-  }
-  const signature = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
-
-  const cached = queueDataCache;
-  if (cached?.queuePath === queuePath && cached.signature === signature) {
-    return cached.rows;
-  }
-
-  // The queue is append-only, so on a same-file append only the new tail is
-  // read and parsed; the deduped row set carries over. A replaced, truncated,
-  // or first-seen file falls back to a full read.
-  const devIno = `${stat.dev}:${stat.ino}`;
-  const fileSize = Number(stat.size);
-  const canAppend =
-    cached != null &&
-    cached.queuePath === queuePath &&
-    cached.devIno === devIno &&
-    fileSize >= cached.consumedBytes;
-  let seen = canAppend ? cached.seen : new Map();
-  let offset = canAppend ? cached.consumedBytes : 0;
-
-  // Integrity probe for the append assumption: repo writers only append or
-  // atomically replace (inode change), but an EXTERNAL in-place rewrite
-  // (cp over the file, shell redirect) keeps the inode with a same/larger
-  // size while changing the prefix. The byte before our offset must be the
-  // newline that terminated the last consumed line — anything else means the
-  // prefix is no longer ours, so fall back to a full read.
-  if (offset > 0) {
-    try {
-      const fd = fs.openSync(queuePath, "r");
-      try {
-        const probe = Buffer.allocUnsafe(1);
-        if (fs.readSync(fd, probe, 0, 1, offset - 1) !== 1 || probe[0] !== 0x0a) {
-          seen = new Map();
-          offset = 0;
-        }
-      } finally {
-        fs.closeSync(fd);
-      }
-    } catch {
-      seen = new Map();
-      offset = 0;
-    }
-  }
-
-  let raw = "";
-  if (fileSize > offset) {
-    try {
-      if (offset === 0) {
-        raw = fs.readFileSync(queuePath, "utf8");
-      } else {
-        const fd = fs.openSync(queuePath, "r");
-        try {
-          const length = fileSize - offset;
-          const buffer = Buffer.allocUnsafe(length);
-          let read = 0;
-          while (read < length) {
-            // A concurrent truncation between stat and open makes readSync hit
-            // EOF early — without the 0-byte break this loop never terminates.
-            const n = fs.readSync(fd, buffer, read, length - read, offset + read);
-            if (n === 0) break;
-            read += n;
-          }
-          raw = buffer.toString("utf8", 0, read);
-        } finally {
-          fs.closeSync(fd);
-        }
-      }
-    } catch (e) {
-      // ENOENT is legitimate (queue deleted between stat and read); anything
-      // else is a signal we don't want to hide behind an empty array forever —
-      // the dashboard would otherwise render "0 tokens" with no clue the queue
-      // was unreadable.
-      if (e?.code !== "ENOENT") {
-        console.error("[LocalAPI] readQueueData: failed to read queue:", e?.message || e);
-      }
-      return canAppend ? cached.rows : [];
-    }
-  }
-
-  // Parse row-by-row so a single corrupted line (partial write, disk-full
-  // truncation, …) does not wipe out every other row with it. An unterminated
-  // tail is attempted (legacy writers may omit the final newline) but NOT
-  // marked consumed — a mid-append partial line is re-read once it completes.
-  // "\n" (0x0A) never appears inside a multi-byte UTF-8 sequence, so cutting
-  // on the last newline is byte-safe.
-  let consumedBytes = offset;
-  let malformed = 0;
-  if (raw) {
-    const lastNewline = raw.lastIndexOf("\n");
-    if (lastNewline !== -1) {
-      consumedBytes += Buffer.byteLength(raw.slice(0, lastNewline), "utf8") + 1;
-    }
-    const lines = raw.split("\n");
-    for (const line of lines) {
-      if (!line.trim()) continue;
-      try {
-        const row = JSON.parse(line);
-        // Account session states (and the pre-release watermark records
-        // this branch may still hold in a dev queue) are cloud-side control
-        // records, not usage rows - never surface them locally.
-        if (row?.kind === "account_session_state" || row?.kind === "account_sync_watermark") continue;
-        // Deduplicate: each sync appends cumulative totals per bucket, so for
-        // each (source, model, hour_start) keep only the latest (last) entry.
-        const key = `${row.source || ""}|${row.model || ""}|${row.hour_start || ""}`;
-        seen.set(key, normalizeQueueRow(row));
-      } catch {
-        malformed += 1;
-      }
-    }
-  }
-  if (malformed > 0) {
-    console.error(
-      `[LocalAPI] readQueueData: skipped ${malformed} malformed line(s) in ${queuePath}`,
-    );
-  }
-  const rows = Array.from(seen.values());
-  queueDataCache = { queuePath, signature, devIno, consumedBytes, seen, rows };
-  return rows;
-}
+const readQueueData = createAsyncQueueReader({
+  label: "readQueueData",
+  parseRow(row) {
+    if (row?.kind === "account_session_state" || row?.kind === "account_sync_watermark") return null;
+    return {
+      key: `${row.source || ""}|${row.model || ""}|${row.hour_start || ""}`,
+      row: normalizeQueueRow(row),
+    };
+  },
+});
 
 function rowDayKey(row, timeZoneContext) {
   const hs = row.hour_start;
@@ -382,8 +367,32 @@ function aggregateByDay(rows, timeZoneContext = null) {
     return cached;
   }
 
+  if (!cachedByTimeZone) {
+    cachedByTimeZone = new Map();
+    dailyAggregationCache.set(normalizedRows, cachedByTimeZone);
+  }
+  const pending = buildDailyAggregates(normalizedRows, timeZoneContext).then((daily) => {
+    // Pricing can refresh while a large aggregation yields. Rebuild consistently
+    // with the current catalog instead of publishing a mix of two revisions.
+    if (cacheKey !== timeZoneContextKey(timeZoneContext || {})) {
+      cachedByTimeZone.delete(cacheKey);
+      return aggregateByDay(normalizedRows, timeZoneContext);
+    }
+    return daily;
+  }).catch((error) => {
+    if (cachedByTimeZone.get(cacheKey) === pending) cachedByTimeZone.delete(cacheKey);
+    throw error;
+  });
+  // Share both completed and in-flight aggregates across summary/daily/heatmap.
+  boundedCacheSet(cachedByTimeZone, cacheKey, pending, MAX_TIME_ZONE_CACHE_ENTRIES);
+  return pending;
+}
+
+async function buildDailyAggregates(normalizedRows, timeZoneContext) {
   const byDay = new Map();
+  let processed = 0;
   for (const row of normalizedRows) {
+    if (++processed % AGGREGATION_BATCH_ROWS === 0) await yieldToRequests();
     if (!row.hour_start) continue;
     const day = rowDayKey(row, timeZoneContext);
     if (!day) continue;
@@ -419,11 +428,6 @@ function aggregateByDay(rows, timeZoneContext = null) {
     a.models[model] = (a.models[model] || 0) + (row.total_tokens || 0);
   }
   const daily = Array.from(byDay.values()).sort((a, b) => a.day.localeCompare(b.day));
-  if (!cachedByTimeZone) {
-    cachedByTimeZone = new Map();
-    dailyAggregationCache.set(normalizedRows, cachedByTimeZone);
-  }
-  boundedCacheSet(cachedByTimeZone, cacheKey, daily, MAX_TIME_ZONE_CACHE_ENTRIES);
   return daily;
 }
 
@@ -525,17 +529,6 @@ function buildCodexCategoryFallbackFromQueue(queueRows, { from, to, timeZoneCont
 function getRequestedUsageScope(url) {
   if (url.searchParams.get("include_account_level") === "1") return "all";
   return normalizeUsageScope(url.searchParams.get("scope"));
-}
-
-function scopedQueueRows(queuePath, url) {
-  const scope = getRequestedUsageScope(url);
-  const allRows = readQueueData(queuePath);
-  return {
-    scope,
-    allRows,
-    rows: filterRowsByUsageScope(allRows, scope),
-    excludedSources: listExcludedSources(allRows, scope),
-  };
 }
 
 // ── Local achievements ───────────────────────────────────────────────────────
@@ -887,9 +880,11 @@ function formatPartsDayKey(parts) {
   return `${parts.year}-${String(parts.month).padStart(2, "0")}-${String(parts.day).padStart(2, "0")}`;
 }
 
-function aggregateHourlyByDay(rows, dayKey, timeZoneContext) {
+async function aggregateHourlyByDay(rows, dayKey, timeZoneContext) {
   const byHour = new Map();
+  let processed = 0;
   for (const row of rows) {
+    if (++processed % AGGREGATION_BATCH_ROWS === 0) await yieldToRequests();
     if (!row.hour_start) continue;
     const parts = getZonedParts(new Date(row.hour_start), timeZoneContext);
     if (!parts) continue;
@@ -926,6 +921,287 @@ function aggregateHourlyByDay(rows, dayKey, timeZoneContext) {
   }
   return Array.from(byHour.values()).sort((a, b) => a.hour.localeCompare(b.hour));
 }
+
+// ---------------------------------------------------------------------------
+// Usage payload builders
+// ---------------------------------------------------------------------------
+// One function per local usage endpoint, from queue rows to the response body
+// (without scope fields). The account view reuses them to price this device's
+// not-yet-uploaded usage exactly as the local view does.
+
+function withUsageScope(payload, scope, excludedSources) {
+  return { ...payload, scope, excluded_sources: excludedSources };
+}
+
+async function buildUsageSummaryPayload(rows, url) {
+  const from = url.searchParams.get("from") || "";
+  const to = url.searchParams.get("to") || "";
+  const timeZoneContext = getTimeZoneContext(url);
+  const allDaily = await aggregateByDay(rows, timeZoneContext);
+  const daily = allDaily.filter((d) => d.day >= from && d.day <= to);
+  const totals = daily.reduce(
+    (acc, r) => {
+      acc.total_tokens += r.total_tokens;
+      acc.billable_total_tokens += r.billable_total_tokens;
+      acc.total_cost_usd += r.total_cost_usd || 0;
+      acc.input_tokens += r.input_tokens;
+      acc.output_tokens += r.output_tokens;
+      acc.cached_input_tokens += r.cached_input_tokens;
+      acc.cache_creation_input_tokens += r.cache_creation_input_tokens;
+      acc.reasoning_output_tokens += r.reasoning_output_tokens;
+      acc.conversation_count += r.conversation_count;
+      return acc;
+    },
+    { total_tokens: 0, billable_total_tokens: 0, total_cost_usd: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, cache_creation_input_tokens: 0, reasoning_output_tokens: 0, conversation_count: 0 },
+  );
+  const totalCost = totals.total_cost_usd;
+
+  const todayParts = getZonedParts(new Date(), timeZoneContext);
+  const todayStr = formatPartsDayKey(todayParts) || new Date().toISOString().slice(0, 10);
+
+  const shiftDay = (dayStr, delta) => {
+    const d = new Date(`${dayStr}T00:00:00Z`);
+    d.setUTCDate(d.getUTCDate() + delta);
+    return d.toISOString().slice(0, 10);
+  };
+  const collectDays = (n) => {
+    const out = [];
+    for (let i = n - 1; i >= 0; i--) {
+      const ds = shiftDay(todayStr, -i);
+      const dd = allDaily.find((x) => x.day === ds);
+      if (dd) out.push(dd);
+    }
+    return out;
+  };
+  const sumDays = (days) =>
+    days.reduce((a, r) => {
+      a.billable_total_tokens += r.billable_total_tokens;
+      a.conversation_count += r.conversation_count;
+      return a;
+    }, { billable_total_tokens: 0, conversation_count: 0 });
+
+  const l7 = collectDays(7);
+  const l30 = collectDays(30);
+  const l7t = sumDays(l7);
+  const l30t = sumDays(l30);
+  const l7fromStr = shiftDay(todayStr, -6);
+  const l30fromStr = shiftDay(todayStr, -29);
+
+  return {
+    from, to, days: daily.length,
+    totals: { ...totals, total_cost_usd: totalCost.toFixed(6) },
+    rolling: {
+      last_7d: { from: l7fromStr, to: todayStr, active_days: l7.length, totals: l7t },
+      last_30d: { from: l30fromStr, to: todayStr, active_days: l30.length, totals: l30t, avg_per_active_day: l30.length > 0 ? Math.round(l30t.billable_total_tokens / l30.length) : 0 },
+    },
+  };
+}
+
+async function buildUsageDailyPayload(rows, url) {
+  const from = url.searchParams.get("from") || "";
+  const to = url.searchParams.get("to") || "";
+  const timeZoneContext = getTimeZoneContext(url);
+  const daily = (await aggregateByDay(rows, timeZoneContext)).filter((d) => d.day >= from && d.day <= to);
+  return { from, to, data: daily };
+}
+
+async function buildUsageHeatmapPayload(rows, url) {
+  const weeks = parseInt(url.searchParams.get("weeks") || "52", 10);
+  const timeZoneContext = getTimeZoneContext(url);
+  const daily = await aggregateByDay(rows, timeZoneContext);
+  const todayParts = getZonedParts(new Date(), timeZoneContext);
+  const todayStr = formatPartsDayKey(todayParts) || new Date().toISOString().slice(0, 10);
+  const end = new Date(`${todayStr}T00:00:00Z`);
+  const start = new Date(end);
+  start.setUTCDate(start.getUTCDate() - weeks * 7 + 1);
+  const from = start.toISOString().slice(0, 10);
+  const to = end.toISOString().slice(0, 10);
+  const byDay = new Map(daily.map((d) => [d.day, d]));
+
+  const allValues = daily.map((d) => d.billable_total_tokens).filter((v) => v > 0);
+  const maxValue = allValues.length > 0 ? Math.max(...allValues) : 0;
+  const calcLevel = (v) => {
+    if (v <= 0) return 0;
+    if (maxValue === 0) return 1;
+    const r = v / maxValue;
+    if (r <= 0.25) return 1;
+    if (r <= 0.5) return 2;
+    if (r <= 0.75) return 3;
+    return 4;
+  };
+
+  // Build cells and group into weeks (array of 7-cell arrays) for the dashboard
+  const cells = [];
+  const cursor = new Date(start);
+  while (cursor <= end) {
+    const day = cursor.toISOString().slice(0, 10);
+    const data = byDay.get(day);
+    const billable = data?.billable_total_tokens || 0;
+    cells.push({ day, total_tokens: data?.total_tokens || 0, billable_total_tokens: billable, level: calcLevel(billable), models: data?.models || null });
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
+  }
+  const weeksArr = [];
+  for (let i = 0; i < cells.length; i += 7) {
+    weeksArr.push(cells.slice(i, i + 7));
+  }
+
+  let totalCostUsd = 0;
+  for (const d of daily) {
+    if (d.day >= from && d.day <= to) {
+      totalCostUsd += d.total_cost_usd || 0;
+    }
+  }
+
+  return {
+    from,
+    to,
+    week_starts_on: "sun",
+    active_days: cells.filter((c) => c.billable_total_tokens > 0).length,
+    streak_days: 0,
+    weeks: weeksArr,
+    total_cost_usd: totalCostUsd
+  };
+}
+
+async function buildUsageModelBreakdownPayload(rows, url) {
+  const from = url.searchParams.get("from") || "";
+  const to = url.searchParams.get("to") || "";
+  const timeZoneContext = getTimeZoneContext(url);
+  const pricingRevision = getPricingRevision();
+  const bySource = new Map();
+  let processed = 0;
+  for (const row of rows) {
+    if (++processed % AGGREGATION_BATCH_ROWS === 0) await yieldToRequests();
+    if (!row.hour_start) continue;
+    const day = rowDayKey(row, timeZoneContext);
+    if (day < from || day > to) continue;
+    const src = row.source || "unknown";
+    const mdl = row.model || "unknown";
+    if (!bySource.has(src))
+      bySource.set(src, { source: src, source_scope: getSourceScope(src), totals: { total_tokens: 0, billable_total_tokens: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, cache_creation_input_tokens: 0, reasoning_output_tokens: 0, conversation_count: 0, total_cost_usd: "0" }, models: new Map() });
+    const sa = bySource.get(src);
+    sa.totals.total_tokens += row.total_tokens || 0;
+    sa.totals.billable_total_tokens += row.billable_total_tokens ?? row.total_tokens ?? 0;
+    sa.totals.input_tokens += row.input_tokens || 0;
+    sa.totals.output_tokens += row.output_tokens || 0;
+    sa.totals.cached_input_tokens += row.cached_input_tokens || 0;
+    sa.totals.cache_creation_input_tokens += row.cache_creation_input_tokens || 0;
+    sa.totals.reasoning_output_tokens += row.reasoning_output_tokens || 0;
+    // Request-only sources (#948: credit-billed transcripts that report no
+    // tokens) carry their activity solely as conversation_count — thread it
+    // through so the dashboard can surface "0 tokens / N requests".
+    sa.totals.conversation_count += row.conversation_count || 0;
+    if (!sa.models.has(mdl))
+      sa.models.set(mdl, { model: mdl, model_id: mdl, pricing: getModelPricingInfo(mdl, { source: src }), totals: { total_tokens: 0, billable_total_tokens: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, cache_creation_input_tokens: 0, reasoning_output_tokens: 0, conversation_count: 0, total_cost_usd: "0" } });
+    const ma = sa.models.get(mdl);
+    if (hasUnknownBackendCost(row)) ma.pricing = getModelPricingInfo(mdl, row);
+    const coverage = normalizeCostCoverage(row.cost_coverage);
+    const reportedCost = coverage ? coverage.reported_events > 0 : ["grok", "cline"].includes(src) && Number(row.total_cost_usd) > 0;
+    const costSource = reportedCost && coverage?.missing_events > 0 ? "mixed"
+      : coverage?.allocated_events > 0 ? "allocated" : reportedCost ? "provider_reported" : "model_pricing";
+    if (coverage?.allocated_events > 0) ma.has_allocated_cost = true;
+    ma.cost_source = ma.cost_source && ma.cost_source !== costSource ? "mixed" : costSource;
+    ma.totals.total_tokens += row.total_tokens || 0;
+    ma.totals.billable_total_tokens += row.billable_total_tokens ?? row.total_tokens ?? 0;
+    ma.totals.input_tokens += row.input_tokens || 0;
+    ma.totals.output_tokens += row.output_tokens || 0;
+    ma.totals.cached_input_tokens += row.cached_input_tokens || 0;
+    ma.totals.cache_creation_input_tokens += row.cache_creation_input_tokens || 0;
+    ma.totals.reasoning_output_tokens += row.reasoning_output_tokens || 0;
+    ma.totals.conversation_count += row.conversation_count || 0;
+    // Price each row, exactly as aggregateByDay does for the hero (#653).
+    // computeRowCost is not linear for models with a Fast tier or
+    // long-context rates: priority_* / long_context_* mark a subset of the
+    // base columns rather than adding volume, so they survive only while the
+    // row is intact. Summing the base columns first and pricing once silently
+    // dropped every premium — same tokens, fewer dollars than the hero.
+    ma.totals.total_cost_usd = Number(ma.totals.total_cost_usd || 0) + computeRowCost(row);
+    // Surface the Fast/Ultrafast split (issue 886): per-tier cost allocation
+    // plus the observed subset token columns. Tier costs and the implicit
+    // standard tier (total minus both) always add up to total_cost_usd.
+    const tierCosts = computeRowTierCosts(row);
+    ma.totals.priority_cost_usd = Number(ma.totals.priority_cost_usd || 0) + tierCosts.priority;
+    ma.totals.ultrafast_cost_usd = Number(ma.totals.ultrafast_cost_usd || 0) + tierCosts.ultrafast;
+    for (const prefix of SPEED_TIER_SUBSET_PREFIXES) {
+      for (const field of SPEED_TIER_SUBSET_TOKEN_FIELDS) {
+        const key = `${prefix}${field}`;
+        ma.totals[key] = (ma.totals[key] || 0) + (Number(row[key]) || 0);
+      }
+    }
+  }
+  if (pricingRevision !== getPricingRevision()) return buildUsageModelBreakdownPayload(rows, url);
+
+  const sources = Array.from(bySource.values()).map((s) => {
+    s.models = Array.from(s.models.values())
+      .map((m) => ({
+        ...m,
+        totals: {
+          ...m.totals,
+          total_cost_usd: Number(m.totals.total_cost_usd || 0).toFixed(6),
+          priority_cost_usd: Number(m.totals.priority_cost_usd || 0).toFixed(6),
+          ultrafast_cost_usd: Number(m.totals.ultrafast_cost_usd || 0).toFixed(6),
+        },
+      }))
+      .sort((a, b) => b.totals.total_tokens - a.totals.total_tokens);
+    const sourceCost = s.models.reduce((sum, m) => sum + Number(m.totals.total_cost_usd), 0);
+    s.totals.total_cost_usd = sourceCost.toFixed(6);
+    return s;
+  });
+
+  return {
+    from, to, days: 0, sources,
+    pricing: { model: "per-model", pricing_mode: "per_token_type", source: "litellm", effective_from: new Date().toISOString().slice(0, 10) },
+  };
+}
+
+async function buildUsageHourlyPayload(rows, url) {
+  const day = url.searchParams.get("day") || new Date().toISOString().slice(0, 10);
+  const timeZoneContext = getTimeZoneContext(url);
+  const data = await aggregateHourlyByDay(rows, day, timeZoneContext);
+  return { day, data };
+}
+
+async function buildUsageMonthlyPayload(rows, url) {
+  const from = url.searchParams.get("from") || "";
+  const to = url.searchParams.get("to") || "";
+  const timeZoneContext = getTimeZoneContext(url);
+  const byMonth = new Map();
+  let processed = 0;
+  for (const row of rows) {
+    if (++processed % AGGREGATION_BATCH_ROWS === 0) await yieldToRequests();
+    if (!row.hour_start) continue;
+    const day = rowDayKey(row, timeZoneContext);
+    if (!day || day < from || day > to) continue;
+    const month = day.slice(0, 7);
+    if (!byMonth.has(month))
+      byMonth.set(month, { month, total_tokens: 0, billable_total_tokens: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, cache_creation_input_tokens: 0, reasoning_output_tokens: 0, conversation_count: 0 });
+    const a = byMonth.get(month);
+    a.total_tokens += row.total_tokens || 0;
+    a.billable_total_tokens += row.billable_total_tokens ?? row.total_tokens ?? 0;
+    a.input_tokens += row.input_tokens || 0;
+    a.output_tokens += row.output_tokens || 0;
+    a.cached_input_tokens += row.cached_input_tokens || 0;
+    a.cache_creation_input_tokens += row.cache_creation_input_tokens || 0;
+    a.reasoning_output_tokens += row.reasoning_output_tokens || 0;
+    a.conversation_count += row.conversation_count || 0;
+
+    if (!a.models) {
+      a.models = {};
+    }
+    const model = row.model || "unknown";
+    a.models[model] = (a.models[model] || 0) + (row.total_tokens || 0);
+  }
+  return { from, to, data: Array.from(byMonth.values()).sort((a, b) => a.month.localeCompare(b.month)) };
+}
+
+const USAGE_PAYLOAD_BUILDERS = {
+  "tokentracker-usage-summary": buildUsageSummaryPayload,
+  "tokentracker-usage-daily": buildUsageDailyPayload,
+  "tokentracker-usage-heatmap": buildUsageHeatmapPayload,
+  "tokentracker-usage-model-breakdown": buildUsageModelBreakdownPayload,
+  "tokentracker-usage-hourly": buildUsageHourlyPayload,
+  "tokentracker-usage-monthly": buildUsageMonthlyPayload,
+};
 
 // ---------------------------------------------------------------------------
 // Sync helper
@@ -1006,7 +1282,9 @@ function readBodyLimited(req, maxBytes) {
 
 function runSyncCommand(extraEnv = {}, opts = {}) {
   return new Promise((resolve, reject) => {
-    const args = [TRACKER_BIN, "sync"];
+    const args = opts.trackerDataDir
+      ? ["-e", `require(${JSON.stringify(path.resolve(__dirname, "../commands/sync.js"))}).cmdSync(process.argv.slice(1), ${JSON.stringify({ trackerDataDir: opts.trackerDataDir, home: path.dirname(opts.trackerDataDir), ...(opts.syncContext || {}) })}).catch(e => { console.error(e.message); process.exitCode = 1; })`, "--"]
+      : [TRACKER_BIN, "sync"];
     if (opts.auto === true) args.push("--auto");
     if (opts.background === true) args.push("--background");
     if (opts.allLocalSources === true) args.push("--all-local-sources");
@@ -1022,20 +1300,8 @@ function runSyncCommand(extraEnv = {}, opts = {}) {
     const finish = (fn, v) => {
       if (settled) return;
       settled = true;
-      clearTimeout(tid);
       fn(v);
     };
-    const tid = setTimeout(() => {
-      child.kill("SIGTERM");
-      finish(
-        reject,
-        Object.assign(new Error("Sync timed out"), {
-          code: "SYNC_TIMEOUT",
-          stdout: trimOutput(stdout),
-          stderr: trimOutput(stderr),
-        }),
-      );
-    }, SYNC_TIMEOUT_MS);
     child.stdout?.on("data", (c) => {
       stdout += c;
     });
@@ -1061,6 +1327,23 @@ function runSyncCommand(extraEnv = {}, opts = {}) {
       finish(reject, error);
     });
   });
+}
+
+// The sync child owns its own lifetime: it holds the sync lock and commits its
+// cursors only after the whole scan finishes. Killing it when the HTTP caller
+// stops waiting discarded that progress, so a backlog longer than one wait
+// window was rescanned and killed on every attempt and never landed. The
+// caller gets an answer after `waitMs`; the child keeps running to completion
+// while the child keeps the sync lock.
+function waitForSyncResponse(syncPromise, waitMs = SYNC_RESPONSE_WAIT_MS) {
+  let tid;
+  const expired = new Promise((_, reject) => {
+    tid = setTimeout(() => reject(Object.assign(
+      new Error("Sync is still running in the background"),
+      { code: "SYNC_RUNNING", status: 503 },
+    )), waitMs);
+  });
+  return Promise.race([syncPromise, expired]).finally(() => clearTimeout(tid));
 }
 
 // ---------------------------------------------------------------------------
@@ -1167,7 +1450,17 @@ function scanClaudeProjects(projectMap) {
 // ---------------------------------------------------------------------------
 
 function json(res, data, status) {
-  res.writeHead(status || 200, { "Content-Type": "application/json" });
+  // Usage and cost payloads change on every sync, and cost is re-priced on
+  // every read (pricing is applied per request, never stored in the queue) —
+  // so a cached response can pin stale costs on screen indefinitely. WebView2
+  // caches responses that carry no freshness directive, and the dashboard's
+  // local fetch path omits `cache: "no-store"` (only the cloud path sets it).
+  // Endpoints that care already set this header by hand; do it once here so
+  // every JSON response is covered.
+  res.writeHead(status || 200, {
+    "Content-Type": "application/json",
+    "Cache-Control": "no-store",
+  });
   res.end(JSON.stringify(data));
 }
 
@@ -1175,8 +1468,23 @@ function json(res, data, status) {
 // Main handler factory
 // ---------------------------------------------------------------------------
 
-function createLocalApiHandler({ queuePath }) {
+function createLocalApiHandler({ queuePath, serverVersion = null, trackerDataDir: isolatedTrackerDataDir = null, syncContext = null }) {
+  const t3QuotaSource = t3QuotaSourceConfig(process.env);
   const qp = queuePath || resolveQueuePath();
+  const trackerDataDir = isolatedTrackerDataDir || path.dirname(qp);
+  const cursorLogin = require("./cursor-login").createCursorLogin({ trackerDir: trackerDataDir });
+  const localUsage = createLocalUsageTransfer({ queuePath: qp, normalizeRow: normalizeQueueRow,
+    identity: () => ({ id: getOrCreateMachineId(qp), name: getSystemDeviceName(), platform: process.platform }) });
+  async function scopedQueueRows(queuePath, url) {
+    const scope = getRequestedUsageScope(url);
+    const ownRows = await readQueueData(queuePath);
+    const selected = url.searchParams.get("device_id") || "";
+    // Only offline IDs select a snapshot; other IDs retain the local fallback.
+    const device = selected.startsWith("local:") ? selected : "";
+    const allRows = url.pathname.startsWith("/functions/tokentracker-usage-") ? await localUsage.view(ownRows, device) : ownRows;
+    return { scope, allRows, rows: filterRowsByUsageScope(allRows, scope), excludedSources: listExcludedSources(allRows, scope) };
+  }
+  const normalizedServerVersion = typeof serverVersion === "string" ? serverVersion.trim() : "";
 
   // Loopback-only mutation guard: /api/local-auth hands this per-boot token
   // to the local dashboard so only same-machine callers can trigger syncs
@@ -1196,7 +1504,32 @@ function createLocalApiHandler({ queuePath }) {
 
   return async function handleLocalApi(req, res, url) {
     const p = url.pathname;
-
+    if (p === "/api/local-usage") {
+      if (!isAuthorizedLocalMutation(req)) { json(res, { code: "unauthorized" }, 401); return true; }
+      try {
+        if (req.method === "GET") {
+          const from = url.searchParams.get("from") || "";
+          const to = url.searchParams.get("to") || "";
+          const context = getTimeZoneContext(url);
+          const inRange = (row) => { const day = rowDayKey(row, context); return day && (!from || day >= from) && (!to || day <= to); };
+          json(res, await localUsage.devices(await readQueueData(qp), inRange));
+        } else if (req.method === "POST") {
+          const body = JSON.parse((await readBodyLimited(req, LOCAL_USAGE_MAX_BYTES + 4096)).toString("utf8"));
+          if (body.action === "export") json(res, { snapshot: await localUsage.exportSnapshot() });
+          else if (body.action === "preview") json(res, await localUsage.preview(body.snapshot));
+          else if (body.action === "import") json(res, await localUsage.importSnapshot(body.snapshot, body.token));
+          else if (body.action === "remove") { await localUsage.remove(body.machine_id); json(res, { ok: true }); }
+          else json(res, { code: "invalid_snapshot" }, 400);
+        } else json(res, { code: "method_not_allowed" }, 405);
+      } catch (error) {
+        json(res, { code: error.code && error.status ? error.code : "transfer_failed" }, error.status || 400);
+      }
+      return true;
+    }
+    if (p.startsWith("/functions/tokentracker-usage-") && url.searchParams.get("device_id")?.startsWith("local:")) {
+      try { await localUsage.view([], url.searchParams.get("device_id")); }
+      catch (error) { json(res, { code: error.code || "transfer_failed" }, error.status || 500); return true; }
+    }
     if (p === "/api/local-auth") {
       if (String(req.method || "GET").toUpperCase() !== "GET") {
         json(res, { error: "Method Not Allowed" }, 405);
@@ -1206,7 +1539,10 @@ function createLocalApiHandler({ queuePath }) {
         "Content-Type": "application/json",
         "Cache-Control": "no-store",
       });
-      res.end(JSON.stringify({ token: localAuthToken }));
+      res.end(JSON.stringify({
+        token: localAuthToken,
+        ...(normalizedServerVersion ? { serverVersion: normalizedServerVersion } : {}),
+      }));
       return true;
     }
 
@@ -1305,13 +1641,16 @@ function createLocalApiHandler({ queuePath }) {
         if (background && body.nativeOnlyWsl === true) {
           extraEnv.TOKENTRACKER_WSL_MODE = "native-only";
         }
-        const result = await runSyncCommand(extraEnv, {
+        const syncPromise = runSyncCommand(extraEnv, {
+          trackerDataDir: isolatedTrackerDataDir,
+          syncContext,
           drain,
           auto,
           background,
           allLocalSources,
           waitForLock: !drain && (!background || allLocalSources),
         });
+        const result = await waitForSyncResponse(syncPromise);
         try {
           const { resetUsageLimitsCache } = require("./usage-limits");
           resetUsageLimitsCache();
@@ -1320,7 +1659,7 @@ function createLocalApiHandler({ queuePath }) {
         }
         json(res, { ok: true, ...result });
       } catch (e) {
-        json(res, { ok: false, error: e?.message, code: e?.code ?? null, stdout: e?.stdout || "", stderr: e?.stderr || "" }, 500);
+        json(res, { ok: false, error: e?.message, code: e?.code ?? null, stdout: e?.stdout || "", stderr: e?.stderr || "" }, e?.status || 500);
       }
       return true;
     }
@@ -1329,7 +1668,7 @@ function createLocalApiHandler({ queuePath }) {
     if (p === "/functions/tokentracker-wrapped") {
       const yearParam = url.searchParams.get("year");
       const year = yearParam ? Number(yearParam) : null;
-      const { rows, scope, excludedSources } = scopedQueueRows(qp, url);
+      const { rows, scope, excludedSources } = await scopedQueueRows(qp, url);
       const { aggregateWrapped } = require("./wrapped-aggregator");
       const summary = aggregateWrapped(rows, year ? { year } : {});
       json(res, { scope, excluded_sources: excludedSources, ...summary });
@@ -1338,79 +1677,15 @@ function createLocalApiHandler({ queuePath }) {
 
     // --- usage-summary ---
     if (p === "/functions/tokentracker-usage-summary") {
-      const from = url.searchParams.get("from") || "";
-      const to = url.searchParams.get("to") || "";
-      const timeZoneContext = getTimeZoneContext(url);
-      const { rows, scope, excludedSources } = scopedQueueRows(qp, url);
-      const allDaily = aggregateByDay(rows, timeZoneContext);
-      const daily = allDaily.filter((d) => d.day >= from && d.day <= to);
-      const totals = daily.reduce(
-        (acc, r) => {
-          acc.total_tokens += r.total_tokens;
-          acc.billable_total_tokens += r.billable_total_tokens;
-          acc.total_cost_usd += r.total_cost_usd || 0;
-          acc.input_tokens += r.input_tokens;
-          acc.output_tokens += r.output_tokens;
-          acc.cached_input_tokens += r.cached_input_tokens;
-          acc.cache_creation_input_tokens += r.cache_creation_input_tokens;
-          acc.reasoning_output_tokens += r.reasoning_output_tokens;
-          acc.conversation_count += r.conversation_count;
-          return acc;
-        },
-        { total_tokens: 0, billable_total_tokens: 0, total_cost_usd: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, cache_creation_input_tokens: 0, reasoning_output_tokens: 0, conversation_count: 0 },
-      );
-      const totalCost = totals.total_cost_usd;
-
-      const todayParts = getZonedParts(new Date(), timeZoneContext);
-      const todayStr = formatPartsDayKey(todayParts) || new Date().toISOString().slice(0, 10);
-
-      const shiftDay = (dayStr, delta) => {
-        const d = new Date(`${dayStr}T00:00:00Z`);
-        d.setUTCDate(d.getUTCDate() + delta);
-        return d.toISOString().slice(0, 10);
-      };
-      const collectDays = (n) => {
-        const out = [];
-        for (let i = n - 1; i >= 0; i--) {
-          const ds = shiftDay(todayStr, -i);
-          const dd = allDaily.find((x) => x.day === ds);
-          if (dd) out.push(dd);
-        }
-        return out;
-      };
-      const sumDays = (days) =>
-        days.reduce((a, r) => {
-          a.billable_total_tokens += r.billable_total_tokens;
-          a.conversation_count += r.conversation_count;
-          return a;
-        }, { billable_total_tokens: 0, conversation_count: 0 });
-
-      const l7 = collectDays(7);
-      const l30 = collectDays(30);
-      const l7t = sumDays(l7);
-      const l30t = sumDays(l30);
-      const l7fromStr = shiftDay(todayStr, -6);
-      const l30fromStr = shiftDay(todayStr, -29);
-
-      json(res, {
-        from, to, days: daily.length, scope, excluded_sources: excludedSources,
-        totals: { ...totals, total_cost_usd: totalCost.toFixed(6) },
-        rolling: {
-          last_7d: { from: l7fromStr, to: todayStr, active_days: l7.length, totals: l7t },
-          last_30d: { from: l30fromStr, to: todayStr, active_days: l30.length, totals: l30t, avg_per_active_day: l30.length > 0 ? Math.round(l30t.billable_total_tokens / l30.length) : 0 },
-        },
-      });
+      const { rows, scope, excludedSources } = await scopedQueueRows(qp, url);
+      json(res, withUsageScope(await buildUsageSummaryPayload(rows, url), scope, excludedSources));
       return true;
     }
 
     // --- usage-daily ---
     if (p === "/functions/tokentracker-usage-daily") {
-      const from = url.searchParams.get("from") || "";
-      const to = url.searchParams.get("to") || "";
-      const timeZoneContext = getTimeZoneContext(url);
-      const { rows, scope, excludedSources } = scopedQueueRows(qp, url);
-      const daily = aggregateByDay(rows, timeZoneContext).filter((d) => d.day >= from && d.day <= to);
-      json(res, { from, to, scope, excluded_sources: excludedSources, data: daily });
+      const { rows, scope, excludedSources } = await scopedQueueRows(qp, url);
+      json(res, withUsageScope(await buildUsageDailyPayload(rows, url), scope, excludedSources));
       return true;
     }
 
@@ -1442,7 +1717,7 @@ function createLocalApiHandler({ queuePath }) {
         json(res, { available: false, from, to, by_model: [], by_tool: [], totals: null });
         return true;
       }
-      const { rows, scope, excludedSources } = scopedQueueRows(qp, url);
+      const { rows, scope, excludedSources } = await scopedQueueRows(qp, url);
       const result = computeQualityPerDollar(rows, outcomes, { from, to });
       json(res, { from, to, scope, excluded_sources: excludedSources, ...result });
       return true;
@@ -1455,10 +1730,12 @@ function createLocalApiHandler({ queuePath }) {
       const refresh = ["1", "true"].includes(url.searchParams.get("refresh"));
       try {
         const { buildSessionAnalytics, summarizeSessions, sessionsToCsv } = require("./session-analytics");
-        const sessions = await buildSessionAnalytics({ force: refresh });
+        // Refresh means "re-walk the session files", not "re-parse everything":
+        // recheck skips the TTL but keeps per-file stat reuse.
+        const sessions = await buildSessionAnalytics({ recheck: refresh });
         const wantsCsv = url.searchParams.get("format") === "csv";
         const includeSessions = wantsCsv || ["1", "true"].includes(url.searchParams.get("include_sessions"));
-        const result = summarizeSessions(sessions, { from, to, includeSessions });
+        const result = summarizeSessions(sessions, { from, to, includeSessions, ...getTimeZoneContext(url) });
         if (wantsCsv) {
           const content = sessionsToCsv(result.sessions);
           res.statusCode = 200;
@@ -1485,16 +1762,45 @@ function createLocalApiHandler({ queuePath }) {
       const refresh = ["1", "true"].includes(url.searchParams.get("refresh"));
       const limitParam = parseInt(url.searchParams.get("limit") || "0", 10);
       const limit = Number.isFinite(limitParam) && limitParam > 0 ? Math.min(limitParam, 2000) : 0;
+      const includeBuckets = !["0", "false"].includes(String(url.searchParams.get("include_buckets") || "").toLowerCase());
+      // The list page renders one model name plus a token/cost/performance
+      // triple per model; the remaining per-model counters (~39 of 44 fields)
+      // are not read by the dashboard, so the browser can opt out of them.
+      const includeModelDetail = !["0", "false"].includes(String(url.searchParams.get("include_model_detail") || "").toLowerCase());
       // This payload contains local paths and resumable session identifiers.
       // The server is loopback-only; additionally prevent browser/proxy caches
       // from retaining the response after the page is closed.
       res.setHeader("Cache-Control", "no-store");
       res.setHeader("X-Content-Type-Options", "nosniff");
       try {
-        const { buildSessionAnalytics, listSessionsForBrowser } = require("./session-analytics");
-        const sessions = await buildSessionAnalytics({ force: refresh });
-        const result = listSessionsForBrowser(sessions, { from, to, limit });
-        json(res, { from, to, ...result });
+        const { buildSessionAnalytics, listSessionsForBrowser, resolveSessionSidecarPath } = require("./session-analytics");
+        const timeZoneContext = getTimeZoneContext(url);
+        const cacheParams = {
+          sidecarPath: resolveSessionSidecarPath(os.homedir()),
+          from,
+          to,
+          limit,
+          includeBuckets,
+          includeModelDetail,
+          ...timeZoneContext,
+        };
+        const beforeCacheKey = sessionsResponseCacheKey(cacheParams);
+        const cacheKey = refresh ? null : beforeCacheKey;
+        const cached = cacheKey ? getCachedSessionsResponse(cacheKey) : null;
+        if (cached) {
+          await sendSessionsResponse(req, res, cached);
+          return true;
+        }
+        const sessions = await buildSessionAnalytics({ recheck: refresh });
+        const result = listSessionsForBrowser(sessions, { from, to, limit, includeBuckets, includeModelDetail, ...timeZoneContext });
+        const afterBuildCacheKey = sessionsResponseCacheKey(cacheParams);
+        const body = JSON.stringify({ from, to, ...result });
+        const afterSerializeCacheKey = sessionsResponseCacheKey(cacheParams);
+        const cacheable = Boolean(afterBuildCacheKey) &&
+          afterBuildCacheKey === afterSerializeCacheKey &&
+          result.data_health.status !== "partial";
+        const entry = rememberSessionsResponse(cacheable ? afterBuildCacheKey : null, Buffer.from(body));
+        await sendSessionsResponse(req, res, entry);
       } catch (error) {
         // Node fs errors embed the absolute path ("EACCES ... open '/Users/…'").
         // Keep that out of the HTTP body and log it locally instead.
@@ -1513,127 +1819,15 @@ function createLocalApiHandler({ queuePath }) {
 
     // --- usage-heatmap ---
     if (p === "/functions/tokentracker-usage-heatmap") {
-      const weeks = parseInt(url.searchParams.get("weeks") || "52", 10);
-      const timeZoneContext = getTimeZoneContext(url);
-      const { rows, scope, excludedSources } = scopedQueueRows(qp, url);
-      const daily = aggregateByDay(rows, timeZoneContext);
-      const todayParts = getZonedParts(new Date(), timeZoneContext);
-      const todayStr = formatPartsDayKey(todayParts) || new Date().toISOString().slice(0, 10);
-      const end = new Date(`${todayStr}T00:00:00Z`);
-      const start = new Date(end);
-      start.setUTCDate(start.getUTCDate() - weeks * 7 + 1);
-      const from = start.toISOString().slice(0, 10);
-      const to = end.toISOString().slice(0, 10);
-      const byDay = new Map(daily.map((d) => [d.day, d]));
-
-      const allValues = daily.map((d) => d.billable_total_tokens).filter((v) => v > 0);
-      const maxValue = allValues.length > 0 ? Math.max(...allValues) : 0;
-      const calcLevel = (v) => {
-        if (v <= 0) return 0;
-        if (maxValue === 0) return 1;
-        const r = v / maxValue;
-        if (r <= 0.25) return 1;
-        if (r <= 0.5) return 2;
-        if (r <= 0.75) return 3;
-        return 4;
-      };
-
-      // Build cells and group into weeks (array of 7-cell arrays) for the dashboard
-      const cells = [];
-      const cursor = new Date(start);
-      while (cursor <= end) {
-        const day = cursor.toISOString().slice(0, 10);
-        const data = byDay.get(day);
-        const billable = data?.billable_total_tokens || 0;
-        cells.push({ day, total_tokens: data?.total_tokens || 0, billable_total_tokens: billable, level: calcLevel(billable), models: data?.models || null });
-        cursor.setUTCDate(cursor.getUTCDate() + 1);
-      }
-      const weeksArr = [];
-      for (let i = 0; i < cells.length; i += 7) {
-        weeksArr.push(cells.slice(i, i + 7));
-      }
-
-      let totalCostUsd = 0;
-      for (const d of daily) {
-        if (d.day >= from && d.day <= to) {
-          totalCostUsd += d.total_cost_usd || 0;
-        }
-      }
-
-      json(res, { 
-        from, 
-        to, 
-        scope, 
-        excluded_sources: excludedSources, 
-        week_starts_on: "sun", 
-        active_days: cells.filter((c) => c.billable_total_tokens > 0).length, 
-        streak_days: 0, 
-        weeks: weeksArr,
-        total_cost_usd: totalCostUsd
-      });
+      const { rows, scope, excludedSources } = await scopedQueueRows(qp, url);
+      json(res, withUsageScope(await buildUsageHeatmapPayload(rows, url), scope, excludedSources));
       return true;
     }
 
     // --- usage-model-breakdown ---
     if (p === "/functions/tokentracker-usage-model-breakdown") {
-      const from = url.searchParams.get("from") || "";
-      const to = url.searchParams.get("to") || "";
-      const timeZoneContext = getTimeZoneContext(url);
-      const { rows: scopedRows, scope, excludedSources } = scopedQueueRows(qp, url);
-      const rows = scopedRows.filter((r) => {
-        if (!r.hour_start) return false;
-        const d = rowDayKey(r, timeZoneContext);
-        return d >= from && d <= to;
-      });
-
-      const bySource = new Map();
-      for (const row of rows) {
-        const src = row.source || "unknown";
-        const mdl = row.model || "unknown";
-        if (!bySource.has(src))
-          bySource.set(src, { source: src, source_scope: getSourceScope(src), totals: { total_tokens: 0, billable_total_tokens: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, cache_creation_input_tokens: 0, reasoning_output_tokens: 0, total_cost_usd: "0" }, models: new Map() });
-        const sa = bySource.get(src);
-        sa.totals.total_tokens += row.total_tokens || 0;
-        sa.totals.billable_total_tokens += row.billable_total_tokens ?? row.total_tokens ?? 0;
-        sa.totals.input_tokens += row.input_tokens || 0;
-        sa.totals.output_tokens += row.output_tokens || 0;
-        sa.totals.cached_input_tokens += row.cached_input_tokens || 0;
-        sa.totals.cache_creation_input_tokens += row.cache_creation_input_tokens || 0;
-        sa.totals.reasoning_output_tokens += row.reasoning_output_tokens || 0;
-        if (!sa.models.has(mdl))
-          sa.models.set(mdl, { model: mdl, model_id: mdl, totals: { total_tokens: 0, billable_total_tokens: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, cache_creation_input_tokens: 0, reasoning_output_tokens: 0, total_cost_usd: "0" } });
-        const ma = sa.models.get(mdl);
-        ma.totals.total_tokens += row.total_tokens || 0;
-        ma.totals.billable_total_tokens += row.billable_total_tokens ?? row.total_tokens ?? 0;
-        ma.totals.input_tokens += row.input_tokens || 0;
-        ma.totals.output_tokens += row.output_tokens || 0;
-        ma.totals.cached_input_tokens += row.cached_input_tokens || 0;
-        ma.totals.cache_creation_input_tokens += row.cache_creation_input_tokens || 0;
-        ma.totals.reasoning_output_tokens += row.reasoning_output_tokens || 0;
-        ma.totals.total_cost_usd = Number(ma.totals.total_cost_usd || 0)
-          + (Number(row.total_cost_usd) || 0);
-      }
-
-      const sources = Array.from(bySource.values()).map((s) => {
-        s.models = Array.from(s.models.values())
-          .map((m) => {
-            const cost = computeRowCost({
-              ...m.totals,
-              model: m.model,
-              source: s.source,
-            });
-            return { ...m, totals: { ...m.totals, total_cost_usd: cost.toFixed(6) } };
-          })
-          .sort((a, b) => b.totals.total_tokens - a.totals.total_tokens);
-        const sourceCost = s.models.reduce((sum, m) => sum + Number(m.totals.total_cost_usd), 0);
-        s.totals.total_cost_usd = sourceCost.toFixed(6);
-        return s;
-      });
-
-      json(res, {
-        from, to, days: 0, scope, excluded_sources: excludedSources, sources,
-        pricing: { model: "per-model", pricing_mode: "per_token_type", source: "litellm", effective_from: new Date().toISOString().slice(0, 10) },
-      });
+      const { rows, scope, excludedSources } = await scopedQueueRows(qp, url);
+      json(res, withUsageScope(await buildUsageModelBreakdownPayload(rows, url), scope, excludedSources));
       return true;
     }
 
@@ -1646,6 +1840,11 @@ function createLocalApiHandler({ queuePath }) {
       const from = url.searchParams.get("from") || "";
       const to = url.searchParams.get("to") || "";
       const requestedSource = (url.searchParams.get("source") || "claude").trim().toLowerCase();
+      const selected = url.searchParams.get("device_id") || "";
+      if (selected.startsWith("local:") ? selected !== `local:${getOrCreateMachineId(qp)}` : !selected && await localUsage.hasImports()) {
+        json(res, { from, to, ...unsupportedCategoryPayload(requestedSource), reason: "local_history_only" });
+        return true;
+      }
       if (requestedSource === "claude") {
         try {
           const result = await computeClaudeCategoryBreakdown({ from, to, projectDir: process.cwd() });
@@ -1667,7 +1866,7 @@ function createLocalApiHandler({ queuePath }) {
             timeZoneContext,
           });
           if (!Number(result?.totals?.total_tokens || 0)) {
-            const fallback = buildCodexCategoryFallbackFromQueue(readQueueData(qp), {
+            const fallback = buildCodexCategoryFallbackFromQueue(await readQueueData(qp), {
               from,
               to,
               timeZoneContext,
@@ -1716,11 +1915,13 @@ function createLocalApiHandler({ queuePath }) {
         ? Math.min(Math.floor(limitParam), PROJECT_USAGE_MAX_ENTRIES)
         : PROJECT_USAGE_MAX_ENTRIES;
       const { timeZoneContext, hasRange, dayInRange, projectRows } =
-        readProjectUsageContext(qp, url);
+        await readProjectUsageContext(qp, url);
 
-      const aggregateEntries = (rows, keyOf, refOf) => {
+      const aggregateEntries = async (rows, keyOf, refOf) => {
         const byKey = new Map();
+        let processed = 0;
         for (const row of rows) {
+          if (++processed % AGGREGATION_BATCH_ROWS === 0) await yieldToRequests();
           if (hasRange && !dayInRange(rowDayKey(row, timeZoneContext))) continue;
           const key = keyOf(row);
           if (!byKey.has(key)) {
@@ -1769,7 +1970,7 @@ function createLocalApiHandler({ queuePath }) {
           }));
       };
 
-      let entries = aggregateEntries(
+      let entries = await aggregateEntries(
         projectRows,
         (row) => row.project_key || "unknown",
         (row) => row.project_ref || "",
@@ -1781,8 +1982,8 @@ function createLocalApiHandler({ queuePath }) {
       // totally empty. This path used to also exist for the non-empty case
       // and produce wrong numbers; keep it only as the empty fallback.
       if (entries.length === 0 && projectRows.length === 0) {
-        entries = aggregateEntries(
-          readQueueData(qp),
+        entries = await aggregateEntries(
+          await readQueueData(qp),
           (row) => row.source || "unknown",
           // Synthetic source-only row: leave project_ref empty rather than
           // fabricating `https://${src}.ai`, which resolves to unrelated
@@ -1807,7 +2008,7 @@ function createLocalApiHandler({ queuePath }) {
         return true;
       }
       const { from, to, timeZoneContext, dayInRange, projectRows } =
-        readProjectUsageContext(qp, url);
+        await readProjectUsageContext(qp, url);
 
       const emptyMeasures = () => ({
         total_tokens: 0,
@@ -1837,8 +2038,9 @@ function createLocalApiHandler({ queuePath }) {
       const byDay = new Map();
       const bySource = new Map();
       let rangeTotalTokens = 0;
-
+      let processed = 0;
       for (const row of projectRows) {
+        if (++processed % AGGREGATION_BATCH_ROWS === 0) await yieldToRequests();
         const day = rowDayKey(row, timeZoneContext);
         if (!dayInRange(day)) continue;
         rangeTotalTokens += Number(row.total_tokens || 0);
@@ -1904,6 +2106,162 @@ function createLocalApiHandler({ queuePath }) {
           account_view: false,
         },
       });
+      return true;
+    }
+
+    // Explicit Cursor browser authorization. Never return the verifier or session token.
+    if (p === "/functions/tokentracker-cursor-connection") {
+      if (!isAuthorizedLocalMutation(req)) {
+        json(res, { error: "Unauthorized" }, 401);
+        return true;
+      }
+      res.setHeader("Cache-Control", "no-store");
+      const method = String(req.method || "GET").toUpperCase();
+      if (method === "GET") {
+        json(res, cursorLogin.status());
+        return true;
+      }
+      if (method !== "POST") {
+        json(res, { error: "Method Not Allowed" }, 405);
+        return true;
+      }
+      let body;
+      try { body = await readJsonBody(req); } catch {
+        json(res, { error: "Invalid JSON body" }, 400);
+        return true;
+      }
+      try {
+        let result;
+        switch (body?.action) {
+          case "start": result = cursorLogin.start(); break;
+          case "poll": result = await cursorLogin.poll(body.attemptId); break;
+          case "cancel": result = cursorLogin.cancel(body.attemptId); break;
+          case "disconnect": result = cursorLogin.disconnect(); break;
+          default:
+            json(res, { error: "Unknown Cursor connection action" }, 400);
+            return true;
+        }
+        if (result.status === "connected" || result.status === "disconnected") {
+          require("./usage-limits").resetUsageLimitsCache({ invalidateInFlight: true });
+        }
+        json(res, result);
+      } catch {
+        json(res, { error: "Could not update the Cursor connection" }, 500);
+      }
+      return true;
+    }
+
+    if (p === "/functions/tokentracker-custom-credits-config") {
+      if (!isAuthorizedLocalMutation(req)) {
+        json(res, { error: "Unauthorized" }, 401);
+        return true;
+      }
+      const config = require("./custom-credits");
+      const options = { trackerDir: trackerDataDir };
+      const method = String(req.method || "GET").toUpperCase();
+      try {
+        if (method === "GET") {
+          json(res, config.publicConfig(config.readConfig(options)));
+          return true;
+        }
+        let result;
+        if (method === "PUT") {
+          let body;
+          try { body = await readJsonBody(req); } catch {
+            json(res, { error: "Invalid JSON body" }, 400);
+            return true;
+          }
+          result = config.saveConfig(options, body);
+        } else if (method === "DELETE") {
+          result = config.clearConfig(options);
+        } else {
+          json(res, { error: "Method Not Allowed" }, 405);
+          return true;
+        }
+        require("./usage-limits").resetUsageLimitsCache({ invalidateInFlight: true });
+        json(res, result);
+      } catch (error) {
+        if (error instanceof config.ConfigError) json(res, { error: error.message }, 400);
+        else json(res, { error: "Could not access custom credit settings." }, 500);
+      }
+      return true;
+    }
+
+    // --- provider API keys saved from the Limits panel ---
+    // The key lives in a 0600 file next to the queue, never in the launch
+    // environment: a global `launchctl setenv` reaches every launchd app on
+    // macOS, which is exactly the cross-app leak in #837. GET only reports
+    // whether a key exists and where it came from; it never echoes the secret.
+    if (p === "/functions/tokentracker-provider-key") {
+      const {
+        envNameForProvider,
+        isProviderId,
+        normalizeApiKey,
+        readStoredApiKey,
+        writeStoredApiKey,
+      } = require("./provider-api-key-store");
+      const method = String(req.method || "GET").toUpperCase();
+      if (method === "GET") {
+        const provider = String(url.searchParams.get("provider") || "").trim();
+        if (!isProviderId(provider)) {
+          json(res, { error: "Unknown provider" }, 400);
+          return true;
+        }
+        const envName = envNameForProvider(provider);
+        const envValue = envName ? process.env[envName] : "";
+        const hasEnvKey = typeof envValue === "string" && Boolean(envValue.trim());
+        const hasStoredKey = Boolean(readStoredApiKey({ provider, trackerDir: trackerDataDir }));
+        json(res, {
+          provider,
+          configured: hasEnvKey || hasStoredKey,
+          source: hasEnvKey ? "env" : hasStoredKey ? "stored" : "none",
+        });
+        return true;
+      }
+      if (method === "POST" || method === "PUT") {
+        if (!isAuthorizedLocalMutation(req)) {
+          json(res, { ok: false, error: "Unauthorized" }, 401);
+          return true;
+        }
+        let body;
+        try {
+          body = await readJsonBody(req);
+        } catch {
+          json(res, { ok: false, error: "Invalid JSON body" }, 400);
+          return true;
+        }
+        const provider = typeof body?.provider === "string" ? body.provider.trim() : "";
+        if (!isProviderId(provider)) {
+          json(res, { ok: false, error: "Unknown provider" }, 400);
+          return true;
+        }
+        if (!normalizeApiKey(body?.apiKey)) {
+          json(res, { ok: false, error: "Invalid API key" }, 400);
+          return true;
+        }
+        try {
+          await writeStoredApiKey({ provider, trackerDir: trackerDataDir, apiKey: body.apiKey });
+        } catch {
+          json(res, { ok: false, error: "Could not save the API key" }, 500);
+          return true;
+        }
+        // The in-memory aggregate would otherwise keep serving the previous
+        // credential's row (or "not configured") until its TTL expires.
+        try {
+          const { resetUsageLimitsCache, resolveOpencodeGoLimitsCachePath } = require("./usage-limits");
+          resetUsageLimitsCache({ invalidateInFlight: true });
+          if (provider === "opencode-go") {
+            // The disk snapshot is the stale-bars fallback; it must not
+            // outlive the key that produced it.
+            await fs.promises.unlink(resolveOpencodeGoLimitsCachePath({ trackerDir: trackerDataDir }));
+          }
+        } catch {
+          /* cache invalidation is best effort; the stored key is authoritative */
+        }
+        json(res, { ok: true, configured: true, source: "stored" });
+        return true;
+      }
+      json(res, { error: "Method Not Allowed" }, 405);
       return true;
     }
 
@@ -2026,7 +2384,7 @@ function createLocalApiHandler({ queuePath }) {
         return true;
       }
       const proxyUrl = buildProxyUrl({ ...parsed.value, mode: "manual" });
-      const targetUrl = "https://github.com";
+      const { LITELLM_PRICING_URL: targetUrl } = require("./pricing/litellm-fetcher");
       const result = await runProxyConnectivityTest({
         proxyUrl,
         targetUrl,
@@ -2047,45 +2405,15 @@ function createLocalApiHandler({ queuePath }) {
 
     // --- usage-hourly (stub for day-view) ---
     if (p === "/functions/tokentracker-usage-hourly") {
-      const day = url.searchParams.get("day") || new Date().toISOString().slice(0, 10);
-      const timeZoneContext = getTimeZoneContext(url);
-      const { rows, scope, excludedSources } = scopedQueueRows(qp, url);
-      const data = aggregateHourlyByDay(rows, day, timeZoneContext);
-      json(res, { day, scope, excluded_sources: excludedSources, data });
+      const { rows, scope, excludedSources } = await scopedQueueRows(qp, url);
+      json(res, withUsageScope(await buildUsageHourlyPayload(rows, url), scope, excludedSources));
       return true;
     }
 
     // --- usage-monthly (stub for trend view) ---
     if (p === "/functions/tokentracker-usage-monthly") {
-      const from = url.searchParams.get("from") || "";
-      const to = url.searchParams.get("to") || "";
-      const timeZoneContext = getTimeZoneContext(url);
-      const { rows, scope, excludedSources } = scopedQueueRows(qp, url);
-      const byMonth = new Map();
-      for (const row of rows) {
-        if (!row.hour_start) continue;
-        const day = rowDayKey(row, timeZoneContext);
-        if (!day || day < from || day > to) continue;
-        const month = day.slice(0, 7);
-        if (!byMonth.has(month))
-          byMonth.set(month, { month, total_tokens: 0, billable_total_tokens: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, cache_creation_input_tokens: 0, reasoning_output_tokens: 0, conversation_count: 0 });
-        const a = byMonth.get(month);
-        a.total_tokens += row.total_tokens || 0;
-        a.billable_total_tokens += row.billable_total_tokens ?? row.total_tokens ?? 0;
-        a.input_tokens += row.input_tokens || 0;
-        a.output_tokens += row.output_tokens || 0;
-        a.cached_input_tokens += row.cached_input_tokens || 0;
-        a.cache_creation_input_tokens += row.cache_creation_input_tokens || 0;
-        a.reasoning_output_tokens += row.reasoning_output_tokens || 0;
-        a.conversation_count += row.conversation_count || 0;
-
-        if (!a.models) {
-          a.models = {};
-        }
-        const model = row.model || "unknown";
-        a.models[model] = (a.models[model] || 0) + (row.total_tokens || 0);
-      }
-      json(res, { from, to, scope, excluded_sources: excludedSources, data: Array.from(byMonth.values()).sort((a, b) => a.month.localeCompare(b.month)) });
+      const { rows, scope, excludedSources } = await scopedQueueRows(qp, url);
+      json(res, withUsageScope(await buildUsageMonthlyPayload(rows, url), scope, excludedSources));
       return true;
     }
 
@@ -2112,10 +2440,6 @@ function createLocalApiHandler({ queuePath }) {
             return true;
           }
           const body = await readJsonBody(req);
-          if (body?.action === "install_url") {
-            json(res, { ok: true, pet: await pets.installFromCodexPets(body.url || body.id) });
-            return true;
-          }
           if (body?.action === "remove") {
             json(res, { ok: true, ...pets.removeInstalledPet(body.id) });
             return true;
@@ -2204,30 +2528,6 @@ function createLocalApiHandler({ queuePath }) {
           }
           if (mode === "repos") {
             json(res, { repos: skills.listRepos() });
-            return true;
-          }
-          if (mode === "discover") {
-            const force = url.searchParams.get("force") === "1";
-            json(res, await skills.discoverSkills({ force }));
-            return true;
-          }
-          if (mode === "search") {
-            const data = await skills.searchSkillsSh(
-              url.searchParams.get("q") || "",
-              Number(url.searchParams.get("limit") || 20),
-              Number(url.searchParams.get("offset") || 0),
-            );
-            json(res, data);
-            return true;
-          }
-          if (mode === "popular") {
-            const force = url.searchParams.get("force") === "1";
-            json(res, await skills.fetchPopularSkillsSh({ force }));
-            return true;
-          }
-          if (mode === "updates") {
-            const force = url.searchParams.get("force") === "1";
-            json(res, await skills.checkUpdates({ force }));
             return true;
           }
           if (mode === "activity") {
@@ -2319,10 +2619,6 @@ function createLocalApiHandler({ queuePath }) {
           }
           const body = await readJsonBody(req);
           const action = String(body?.action || "");
-          if (action === "install") {
-            json(res, { ok: true, skill: await skills.installSkill(body.skill, body.targets || ["claude", "codex"]) });
-            return true;
-          }
           if (action === "uninstall") {
             json(res, { ok: true, ...(skills.uninstallSkill(body.id) || {}) });
             return true;
@@ -2365,8 +2661,8 @@ function createLocalApiHandler({ queuePath }) {
     // --- achievements (local badges) ---
     if (p === "/functions/tokentracker-achievements") {
       const timeZoneContext = getTimeZoneContext(url);
-      const queueRows = readQueueData(qp);
-      const { projectRows } = readProjectUsageContext(qp, url);
+      const queueRows = await readQueueData(qp);
+      const { projectRows } = await readProjectUsageContext(qp, url);
       json(res, {
         generated_at: new Date().toISOString(),
         achievements: computeLocalAchievements(queueRows, projectRows, { timeZoneContext }),
@@ -2374,10 +2670,77 @@ function createLocalApiHandler({ queuePath }) {
       return true;
     }
 
+    if (p === "/functions/tokentracker-t3-quota") {
+      if (!t3QuotaSource) {
+        json(res, { error: "Quota source is disabled" }, 404);
+      } else if (req.method !== "GET") {
+        res.setHeader("Allow", "GET");
+        json(res, { error: "Method Not Allowed" }, 405);
+      } else if (!isT3QuotaAuthorized(req.headers?.authorization, t3QuotaSource)) {
+        json(res, { error: "Unauthorized" }, 401);
+      } else {
+        try {
+          const { getUsageLimits, USAGE_LIMITS_PROVIDER_IDS } = require("./usage-limits");
+          const snapshot = await getUsageLimits({
+            home: os.homedir(),
+            trackerDir: trackerDataDir,
+            env: process.env,
+            platform: process.platform,
+            hiddenProviders: USAGE_LIMITS_PROVIDER_IDS.filter((id) => id !== "kimi"),
+            providerTimeoutMs: 6500,
+          });
+          const report = buildT3QuotaResponse(snapshot.kimi, t3QuotaSource.providerInstanceId);
+          if (report) json(res, report);
+          else json(res, { error: "Fresh Kimi quota unavailable" }, 503);
+        } catch {
+          json(res, { error: "Fresh Kimi quota unavailable" }, 503);
+        }
+      }
+      return true;
+    }
+
+    if (p === "/functions/tokentracker-pricing") {
+      const method = String(req.method || "GET").toUpperCase();
+      if (method === "GET") {
+        json(res, getPricingHealth());
+      } else if (method === "POST") {
+        if (!isAuthorizedLocalMutation(req)) {
+          json(res, { ok: false, error: "Unauthorized" }, 401);
+        } else {
+          await ensurePricingLoaded();
+          const ok = await refreshPricing();
+          json(res, { ...getPricingHealth(), ok }, ok ? 200 : 503);
+        }
+      } else {
+        json(res, { error: "Method Not Allowed" }, 405);
+      }
+      return true;
+    }
+
     // --- usage-limits ---
     if (p === "/functions/tokentracker-usage-limits") {
-      const { getUsageLimits, resetUsageLimitsCache } = require("./usage-limits");
+      const { getUsageLimits, resetUsageLimitsCache, normalizeHiddenProviders } = require("./usage-limits");
       try {
+        // Devin quota is opt-in (Settings > Usage & Limits > Providers). An
+        // explicit devin=1 without local authentication is rejected before any
+        // cache reset or provider work — silently downgrading it to a disabled
+        // response would misreport an enabled client as a disabled provider.
+        // Authorization is evaluated unconditionally so the check never depends
+        // on the user-controlled opt-in flag itself.
+        const localAuthorized = isAuthorizedLocalMutation(req);
+        const devinParam = url.searchParams.get("devin");
+        const devinEnabled = devinParam === "1" || devinParam === "true";
+        // Provider visibility gate (#956): hidden=<csv> names provider rows to
+        // skip entirely — no upstream call, no credential read. Like devin=1,
+        // an explicit list is honored only together with the loopback auth
+        // header (letting an unauthenticated caller scope the fetch would let
+        // it pick exactly which credentials to leave alone). Unknown ids are
+        // dropped by the normalizer, so the gate only ever narrows.
+        const hiddenProviders = normalizeHiddenProviders(url.searchParams.get("hidden"));
+        if ((devinEnabled || hiddenProviders) && !localAuthorized) {
+          json(res, { error: "Unauthorized" }, 401);
+          return true;
+        }
         const refreshParam = url.searchParams.get("refresh");
         const forceRefresh = refreshParam === "1" || refreshParam === "true";
         if (forceRefresh) {
@@ -2385,11 +2748,17 @@ function createLocalApiHandler({ queuePath }) {
         }
         const data = await getUsageLimits({
           home: os.homedir(),
+          trackerDir: trackerDataDir,
           env: process.env,
           platform: process.platform,
           // Punches through the Claude disk fresh-cache (but not the 429
           // cooldown) — an explicit user refresh should hit upstream.
           forceRefresh,
+          devinEnabled,
+          // Legacy unauthenticated readers can still fetch public provider
+          // rows, but cannot read the custom gateway config or poll its API.
+          allowCustomCredits: localAuthorized,
+          hiddenProviders,
         });
         json(res, data);
       } catch (e) {

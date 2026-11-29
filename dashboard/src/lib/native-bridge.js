@@ -22,12 +22,17 @@ if (typeof window !== "undefined") {
     if (typeof d !== "boolean") return;
     nativeSystemDark = d;
     // Defensive: also write .dark directly so the page reflects the change
-    // even before React re-renders. ThemeProvider's applyThemeToDOM will
-    // converge on the same value moments later.
+    // even before React re-renders — but only when the dashboard follows the
+    // system. When the user pinned light/dark, the push merely refreshes the
+    // cache; writing the class here would hijack the pinned theme and React
+    // would never revert it (resolvedTheme does not change).
     try {
-      const root = document.documentElement;
-      if (d) root.classList.add("dark");
-      else root.classList.remove("dark");
+      const theme = localStorage.getItem("tokentracker-theme") || "system";
+      if (theme === "system") {
+        const root = document.documentElement;
+        if (d) root.classList.add("dark");
+        else root.classList.remove("dark");
+      }
     } catch { /* ignore */ }
     nativeSystemListeners.forEach((cb) => {
       try { cb(d); } catch { /* ignore listener errors */ }
@@ -76,6 +81,25 @@ export function isNativeWindowsApp() {
   return Boolean(window.chrome?.webview) && isNativeApp();
 }
 
+/**
+ * True when running inside the Linux Tauri app. Tauri injects
+ * `__TAURI_INTERNALS__` into every webview it hosts, and the Linux app loads
+ * the dashboard without `?app=1`, so this can't key off `isNativeApp()`.
+ */
+export function isNativeLinuxApp() {
+  if (typeof window === "undefined") return false;
+  return Boolean(window.__TAURI_INTERNALS__);
+}
+
+/**
+ * Set by the Linux app (`desktop.rs`) on GNOME Shell when the top-bar
+ * extension is installed but not turned on.
+ */
+export function canOfferTopBarExtension() {
+  if (typeof window === "undefined") return false;
+  return window.__TOKENTRACKER_OFFER_TOP_BAR__ === true;
+}
+
 function getHandler() {
   if (typeof window === "undefined") return null;
   return window.webkit?.messageHandlers?.nativeBridge ?? null;
@@ -115,6 +139,82 @@ function post(message) {
 /** Post a generic message to either native host. */
 export function postNativeMessage(message) {
   return post(message);
+}
+
+const LOCAL_EXPORT_EVENT = "tokentracker:local-export-result";
+const LOCAL_EXPORT_MAX_BYTES = 5 * 1024 * 1024;
+const LOCAL_EXPORT_NAME = /^tokentracker-local-[A-Za-z0-9][A-Za-z0-9_-]{0,150}\.json$/;
+
+function exportError(code) {
+  const error = new Error(code);
+  error.code = code;
+  return error;
+}
+
+/** Native saves acknowledge the actual write. Browser callers use their Blob fallback. */
+export function saveLocalUsageExport({ filename, content, format, signal }) {
+  const native = typeof window !== "undefined" && (
+    isNativeEmbed() || isNativeWindowsApp() || isNativeLinuxApp() || isNativeApp()
+  );
+  if (!native) return Promise.resolve(null);
+  if (signal?.aborted) return Promise.reject(new DOMException("Aborted", "AbortError"));
+  if (format !== "json" || typeof filename !== "string" || !LOCAL_EXPORT_NAME.test(filename)
+    || typeof content !== "string" || !content || content.includes("\0")
+    || new TextEncoder().encode(content).byteLength > LOCAL_EXPORT_MAX_BYTES) {
+    return Promise.reject(exportError("invalid_export"));
+  }
+
+  const mac = window.webkit?.messageHandlers?.nativeBridge;
+  const win = window.chrome?.webview;
+  const invoke = window.__TAURI_INTERNALS__?.invoke;
+  if (window.__TOKENTRACKER_LOCAL_EXPORT__ !== true
+    || !(typeof mac?.postMessage === "function" || typeof win?.postMessage === "function"
+      || typeof invoke === "function")) {
+    return Promise.reject(exportError("unsupported"));
+  }
+  const requestId = crypto.randomUUID();
+  const stem = filename.slice(0, -(format.length + 1));
+  const payload = { type: "saveLocalUsageExport", requestId, filename, content, format };
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timer;
+    const finish = (error, result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      window.removeEventListener(LOCAL_EXPORT_EVENT, receive);
+      signal?.removeEventListener("abort", abort);
+      if (error) reject(error);
+      else resolve(result);
+    };
+    const abort = () => finish(new DOMException("Aborted", "AbortError"));
+    const acknowledge = (detail) => {
+      if (!detail || detail.requestId !== requestId) return;
+      const savedName = detail.filename;
+      const collisionName = typeof savedName === "string" && savedName.startsWith(`${stem}-`)
+        && /^-[1-9]\d{0,2}\.(csv|json)$/.test(savedName.slice(stem.length)) && savedName.endsWith(`.${format}`);
+      if (detail.saved === true && (savedName === filename || collisionName)) {
+        finish(null, { saved: true, filename: detail.filename });
+      } else {
+        const code = ["invalid_export", "forbidden_source", "save_failed", "unsupported"]
+          .includes(detail.errorCode) ? detail.errorCode : "save_failed";
+        finish(exportError(code));
+      }
+    };
+    const receive = (event) => acknowledge(event.detail);
+    window.addEventListener(LOCAL_EXPORT_EVENT, receive);
+    signal?.addEventListener("abort", abort, { once: true });
+    timer = setTimeout(() => finish(exportError("save_timeout")), 15000);
+    if (signal?.aborted) { abort(); return; }
+    try {
+      if (typeof mac?.postMessage === "function") mac.postMessage(payload);
+      else if (typeof win?.postMessage === "function") win.postMessage(JSON.stringify(payload));
+      else Promise.resolve(invoke("save_local_usage_export", { message: payload }))
+        .then(acknowledge, () => finish(exportError("save_failed")));
+    } catch {
+      finish(exportError("save_failed"));
+    }
+  });
 }
 
 export function notifyNative({ title, body, id }) {
@@ -164,10 +264,12 @@ export function onNativeSettings(handler) {
   return () => window.removeEventListener("native:settings", listener);
 }
 
-/** Desktop-pet settings are supported by both the macOS and Windows native hosts. */
+/** Desktop-pet settings are supported by the macOS, Windows and Linux native hosts. */
 export function isPetBridgeAvailable() {
   if (typeof window === "undefined") return false;
-  return Boolean(window.webkit?.messageHandlers?.nativeBridge || window.chrome?.webview);
+  return Boolean(
+    window.webkit?.messageHandlers?.nativeBridge || window.chrome?.webview || isNativeLinuxApp(),
+  );
 }
 
 function postPetMessage(message) {
@@ -182,6 +284,13 @@ function postPetMessage(message) {
   if (window.chrome?.webview) {
     try {
       window.chrome.webview.postMessage(JSON.stringify(message));
+      return true;
+    } catch { return false; }
+  }
+  // Linux Tauri host: replies arrive as `native:petSettings` events, same as the others.
+  if (isNativeLinuxApp()) {
+    try {
+      window.__TAURI_INTERNALS__.invoke("pet_bridge", { message })?.catch?.(() => {});
       return true;
     } catch { return false; }
   }

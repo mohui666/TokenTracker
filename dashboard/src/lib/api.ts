@@ -12,6 +12,16 @@ import {
   isMockEnabled,
 } from "./mock-data";
 import { getLocalApiAuthHeaders } from "./local-api-auth";
+import { expandHeatmapCompact } from "./heatmap-compact";
+
+import { customCreditRequestRevision } from "./custom-credit-config";
+
+export function isLocalhostHost() {
+  return (
+    typeof window !== "undefined" &&
+    (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1")
+  );
+}
 
 type AnyRecord = Record<string, any>;
 
@@ -22,7 +32,6 @@ const inFlightJsonGets = new Map<string, Promise<any>>();
 const sessionInsightsResponseCache = new Map<string, { fetchedAt: number; value: any }>();
 const SESSION_INSIGHTS_RESPONSE_TTL_MS = 5 * 60_000;
 const SESSION_INSIGHTS_RESPONSE_STALE_IF_ERROR_MS = 15 * 60_000;
-
 function coalesceJsonGet(key: string, request: () => Promise<any>) {
   const existing = inFlightJsonGets.get(key);
   if (existing) return existing;
@@ -54,6 +63,7 @@ const PATHS = {
   userStatus: "tokentracker-user-status",
   localSync: "tokentracker-local-sync",
   usageLimits: "tokentracker-usage-limits",
+  providerKey: "tokentracker-provider-key",
   outcomes: "tokentracker-outcomes",
   sessionInsights: "tokentracker-session-insights",
   contextHealth: "tokentracker-context-health",
@@ -67,7 +77,8 @@ async function fetchLocalJson(slug: string, params?: AnyRecord, options?: AnyRec
     }
   }
   const { accessToken: _omit, ...fetchOptions } = options || {};
-  return coalesceJsonGet(url.toString(), async () => {
+  const requestKey = slug === PATHS.usageLimits ? url.toString() + "\0" + customCreditRequestRevision() : url.toString();
+  return coalesceJsonGet(requestKey, async () => {
     const response = await fetch(url.toString(), {
       headers: { Accept: "application/json" },
       cache: "no-store",
@@ -308,6 +319,7 @@ export async function getUsageCategoryBreakdown({
   from,
   to,
   source = "claude",
+  device,
   timeZone,
   tzOffsetMinutes,
 }: AnyRecord = {}) {
@@ -315,7 +327,7 @@ export async function getUsageCategoryBreakdown({
     return getMockUsageCategoryBreakdown({ from, to, source });
   }
   const tzParams = buildTimeZoneParams({ timeZone, tzOffsetMinutes });
-  return fetchLocalJson(PATHS.usageCategoryBreakdown, { from, to, source, ...tzParams });
+  return fetchLocalJson(PATHS.usageCategoryBreakdown, { from, to, source, ...buildFilterParams({ device }), ...tzParams });
 }
 
 export async function getUsageDaily({
@@ -377,9 +389,108 @@ export async function getUsageMonthly({
   }, { accessToken });
 }
 
-export async function getUsageLimits(opts: { refresh?: boolean } = {}) {
-  const params = opts?.refresh ? { refresh: "1" } : undefined;
-  return fetchLocalJson(PATHS.usageLimits, params);
+export async function getUsageLimits(
+  opts: { refresh?: boolean; devinEnabled?: boolean; hiddenProviders?: readonly string[] } = {},
+) {
+  const params: AnyRecord = opts?.refresh ? { refresh: "1" } : {};
+  const options: AnyRecord = {};
+  // Devin quota is opt-in: devin=1 is honored by the local API only together
+  // with the loopback auth header, so the flag alone can never trigger a
+  // credential read. Away from the local backend (e.g. the hosted site) there
+  // is nothing to opt in to, so the flag is not sent at all.
+  if (opts?.devinEnabled === true && isLocalhostHost()) {
+    params.devin = "1";
+  }
+  // Provider visibility (issue 956): hidden providers are not fetched at all — no
+  // upstream call, no credential read. Same loopback-auth requirement as the
+  // devin opt-in, same off-host silence; an empty list sends nothing, which
+  // keeps legacy clients (and the hosted site) on the fetch-everything path.
+  const hiddenProviders = (opts?.hiddenProviders ?? []).filter(
+    (id) => typeof id === "string" && id !== "",
+  );
+  if (hiddenProviders.length > 0 && isLocalhostHost()) {
+    params.hidden = hiddenProviders.join(",");
+  }
+  // The configured private gateway is only available to authenticated local clients.
+  if (isLocalhostHost()) {
+    options.headers = {
+      Accept: "application/json",
+      ...(await getLocalApiAuthHeaders()),
+    };
+  }
+  return fetchLocalJson(PATHS.usageLimits, params, options);
+}
+
+export type CustomCreditConfig = {
+  gatewayBaseUrl: string;
+  displayName?: string;
+  hasApiKey: boolean;
+  dailyCreditLimit: number | null;
+  weeklyCreditLimit: number | null;
+  monthlyCreditLimit: number | null;
+};
+
+export async function customCreditConfig(
+  method: "GET" | "PUT" | "DELETE" = "GET",
+  config?: Omit<CustomCreditConfig, "hasApiKey"> & { apiKey?: string },
+): Promise<CustomCreditConfig> {
+  if (!isLocalhostHost()) throw new Error("Custom credit settings require the local dashboard");
+  const response = await fetch("/functions/tokentracker-custom-credits-config", {
+    method,
+    headers: { "Content-Type": "application/json", ...(await getLocalApiAuthHeaders()) },
+    ...(config ? { body: JSON.stringify(config) } : {}),
+    cache: "no-store",
+  });
+  if (!response.ok) throw new Error(`Request failed with HTTP ${response.status}`);
+  return response.json();
+}
+
+export type CursorConnection = {
+  status: "disconnected" | "pending" | "connected" | "expired" | "failed" | "cancelled";
+  attemptId?: string;
+  authUrl?: string;
+  expiresAt?: number | string;
+};
+
+export async function updateCursorConnection(
+  action?: "start" | "poll" | "cancel" | "disconnect",
+  attemptId?: string,
+): Promise<CursorConnection> {
+  if (!isLocalhostHost()) throw new Error("Cursor connections require the local dashboard");
+  const response = await fetch("/functions/tokentracker-cursor-connection", {
+    method: action ? "POST" : "GET",
+    headers: { Accept: "application/json", "Content-Type": "application/json", ...(await getLocalApiAuthHeaders()) },
+    ...(action ? { body: JSON.stringify({ action, attemptId }) } : {}),
+    cache: "no-store",
+  });
+  if (!response.ok) throw new Error(`Request failed with HTTP ${response.status}`);
+  return response.json();
+}
+
+/**
+ * Saves a provider API key in TokenTracker's own 0600 store (never the launch
+ * environment). Only the local backend implements this endpoint; the key is
+ * sent to the loopback server and is never logged or echoed back.
+ */
+export async function saveProviderApiKey(
+  provider: "opencode-go" | "command-code" | "deepseek",
+  apiKey: string,
+): Promise<{ ok: boolean; configured: boolean; source: string }> {
+  const authHeaders = await getLocalApiAuthHeaders();
+  const response = await fetch(`/functions/${PATHS.providerKey}`, {
+    method: "POST",
+    headers: {
+      Accept: "application/json",
+      "Content-Type": "application/json",
+      ...authHeaders,
+    },
+    body: JSON.stringify({ provider, apiKey }),
+    cache: "no-store",
+  });
+  if (!response.ok) {
+    throw new Error(`Request failed with HTTP ${response.status}`);
+  }
+  return response.json();
 }
 
 export async function getUsageHeatmap({

@@ -145,6 +145,7 @@ test("the store file is private from creation even without the chmod fallback", 
 
 test("a write refuses to touch a store it cannot read", async (t) => {
   const trackerDir = await makeTrackerDir("tt-subscription-manager-unreadable-");
+  const realReadFile = fs.readFile;
   try {
     const storePath = resolveSubscriptionsPath(trackerDir);
     const original = JSON.stringify({
@@ -167,6 +168,7 @@ test("a write refuses to touch a store it cannot read", async (t) => {
     const files = await fs.readdir(trackerDir);
     assert.ok(!files.some((name) => name.includes(".corrupt-")));
   } finally {
+    fs.readFile = realReadFile;
     await fs.rm(trackerDir, { recursive: true, force: true });
   }
 });

@@ -11,7 +11,12 @@ const {
   readJson,
   writeJson,
   chmod600IfPossible,
+  openLock,
 } = require("../lib/fs");
+const { copyRuntimeTree, ensureRuntimeDirectory } = require("../lib/runtime-copy");
+const { resolveMimoNativeDbPath } = require("../lib/install-resolver");
+const { resolveDumateDbPaths } = require("../lib/dumate");
+const { expandHome } = require("../lib/scan-roots");
 const { prompt, promptHidden } = require("../lib/prompt");
 const {
   upsertCodexNotify,
@@ -69,10 +74,15 @@ const {
   resolvePiAgentDir,
   piAgentDirCollidesWithOmp,
   resolvePrimeAgentDir,
+  resolveDeepaiCodeSessionsDir,
+  resolveMinimaxCodeSessionsDir,
+  resolveCommandCodeHome,
   resolveLmstudioLogFiles,
   resolveUnslothDbPath,
   resolveAnythingllmDbPath,
+  resolveDevinDbPath,
   resolveReasonixHome,
+  resolveMuseHome,
   resolveTraeStoragePath,
 } = require("../lib/rollout");
 const {
@@ -116,6 +126,7 @@ const SUPPORTED_PROVIDERS = [
   "Antigravity",
   "Kiro",
   "OpenCode",
+  "OpenSquilla",
   "OpenClaw",
   "Every Code",
   "Hermes Agent",
@@ -123,13 +134,16 @@ const SUPPORTED_PROVIDERS = [
   "Kimi Code",
   "CodeBuddy",
   "WorkBuddy",
+  "WorkBuddy AI",
   "Grok Build",
   "oh-my-pi",
+  "OmO",
   "pi",
   "Dots",
   "Prime Agent",
   "Craft Agents",
   "Reasonix",
+  "Muse Code",
   "Kilo CLI",
   "Kilo Code",
   "Roo Code",
@@ -137,19 +151,26 @@ const SUPPORTED_PROVIDERS = [
   "Goose",
   "Droid",
   "Mimo",
+  "DuMate",
   "ZCode",
   "Qoder",
   "AnythingLLM Desktop",
   "Claude Science",
   "DeepSeek Harness",
   "TRAE Work CN",
+  "TRAE",
   "LM Studio",
   "Unsloth Studio",
+  "Devin CLI",
+  "Cline",
+  "MiniMax Code",
+  "Command Code",
+  "DeepAI Code",
 ];
 
-async function cmdInit(argv) {
+async function cmdInit(argv, options = {}) {
   const opts = parseArgs(argv);
-  const home = os.homedir();
+  const home = options.home || os.homedir();
 
   const { rootDir, trackerDir, binDir } = await resolveTrackerPaths({ home });
 
@@ -263,7 +284,7 @@ function renderWelcome() {
       "",
       `${BOLD}Token Tracker${RESET}  ${color("Local-first usage across " + providerCount + " AI CLIs", DIM)}`,
       DIVIDER,
-      `${CYAN}Nothing leaves your machine — token counts only, never prompts or responses.${RESET}`,
+      `${CYAN}Usage data stays on this device. The app connects to refresh model prices and provider quotas.${RESET}`,
       DIVIDER,
       "",
       `  Tracks: ${providerLine}`,
@@ -333,6 +354,7 @@ async function runSetup({
   // configs instead of carrying them forward.
   delete config.baseUrl;
   delete config.dashboardUrl;
+  delete config.anonKey;
   delete config.deviceToken;
   delete config.deviceId;
 
@@ -515,6 +537,10 @@ async function repairRuntimeIntegrations({
       settingsPath: context.workbuddySettingsPath,
       hookCommand: context.workbuddyHookCommand,
     })],
+    ["workbuddy-ai", context.workbuddyAiDir, () => upsertClaudeHook({
+      settingsPath: context.workbuddyAiSettingsPath,
+      hookCommand: context.workbuddyAiHookCommand,
+    })],
   ];
   for (const [key, configDir, repair] of hookRepairs) {
     if (await isDir(configDir)) await attempt(key, repair);
@@ -559,6 +585,12 @@ function buildIntegrationTargets({ home, trackerDir, notifyPath }) {
   const workbuddyDir = process.env.WORKBUDDY_HOME || path.join(home, ".workbuddy");
   const workbuddySettingsPath = path.join(workbuddyDir, "settings.json");
   const workbuddyHookCommand = buildHookCommand(notifyPath, "workbuddy");
+  // WorkBuddy AI is the international build of the very same CLI. It keeps its
+  // data in a sibling home (~/.workbuddy-ai), so it needs its own hook install
+  // and its own --source token to be attributed separately from the CN build.
+  const workbuddyAiDir = expandHome(process.env.WORKBUDDY_AI_HOME, home) || path.join(home, ".workbuddy-ai");
+  const workbuddyAiSettingsPath = path.join(workbuddyAiDir, "settings.json");
+  const workbuddyAiHookCommand = buildHookCommand(notifyPath, "workbuddy-ai");
   const geminiConfigDir = resolveGeminiConfigDir({ home, env: process.env });
   const geminiSettingsPath = resolveGeminiSettingsPath({ configDir: geminiConfigDir });
   const geminiHookCommand = buildGeminiHookCommand(notifyPath);
@@ -584,6 +616,9 @@ function buildIntegrationTargets({ home, trackerDir, notifyPath }) {
     workbuddyDir,
     workbuddySettingsPath,
     workbuddyHookCommand,
+    workbuddyAiDir,
+    workbuddyAiSettingsPath,
+    workbuddyAiHookCommand,
     geminiConfigDir,
     geminiSettingsPath,
     geminiHookCommand,
@@ -767,6 +802,32 @@ async function applyIntegrationSetup({
     }
   }
 
+  // MiniMax Code: passive reader of ~/.minimax/v2/sessions — no hook installation needed.
+  {
+    const minimaxCodeSessionsDir = resolveMinimaxCodeSessionsDir(process.env);
+    if (minimaxCodeSessionsDir && fssync.existsSync(minimaxCodeSessionsDir)) {
+      summary.push({ label: "MiniMax Code", status: "detected", detail: "Passive usage reader (no hook needed)" });
+    }
+  }
+
+  // Command Code (`cmd`): passive reader of ~/.commandcode/projects — no hook
+  // installation needed, and none exists to install.
+  {
+    const commandCodeProjectsDir = path.join(resolveCommandCodeHome(process.env), "projects");
+    if (fssync.existsSync(commandCodeProjectsDir)) {
+      summary.push({ label: "Command Code", status: "detected", detail: "Passive session reader (no hook needed)" });
+    }
+  }
+
+  // DeepAI Code: passive reader of ~/.deepai-code/userdata/deepai/pi/*/sessions —
+  // no hook installation needed.
+  {
+    const deepaiCodeSessionsDir = resolveDeepaiCodeSessionsDir(process.env);
+    if (deepaiCodeSessionsDir && fssync.existsSync(deepaiCodeSessionsDir)) {
+      summary.push({ label: "DeepAI Code", status: "detected", detail: "Passive session reader (no hook needed)" });
+    }
+  }
+
   // Craft Agents: passive reader — no hook installation needed.
   // TokenTracker reads ~/.craft-agent/workspaces/<id>/sessions/**/session.jsonl
   // (and any user-relocated workspace listed in ~/.craft-agent/config.json).
@@ -785,17 +846,25 @@ async function applyIntegrationSetup({
     }
   }
 
-  // Trae SOLO (ByteDance AI IDE): plan snapshot only. Trae keeps its session
-  // transcripts SQLCipher-encrypted and its plaintext summaries hold no token
-  // counts, so there is no usage to read — the detail line must not promise
-  // otherwise ("Passive reader" reads, everywhere else, as "tokens counted").
+  // Muse Code: passive reader of ~/.local/share/muse/sessions/**/session.jsonl.
   {
+    if (fssync.existsSync(path.join(resolveMuseHome(process.env), "sessions"))) {
+      summary.push({ label: "Muse Code", status: "detected", detail: "Passive session reader (no hook needed)" });
+    }
+  }
+
+  // International TRAE usage is read locally; no hook or vendor login is needed.
+  {
+    const { resolveTraeDbPaths } = require("../lib/trae-db");
+    const traeDbPaths = resolveTraeDbPaths(process.env);
     const traeStoragePath = resolveTraeStoragePath(process.env);
-    if (traeStoragePath) {
+    if (traeDbPaths.length || traeStoragePath) {
       summary.push({
-        label: "Trae SOLO",
+        label: "TRAE",
         status: "detected",
-        detail: "Plan info only — Trae exposes no readable token usage",
+        detail: traeDbPaths.length
+          ? "Local usage reader (shared application key; optional TOKENTRACKER_TRAE_SQLCIPHER_KEY override)"
+          : "Plan info only — no local usage database found",
       });
     }
   }
@@ -829,13 +898,18 @@ async function applyIntegrationSetup({
     }
   }
 
+  {
+    const dumateDbPaths = resolveDumateDbPaths({ home });
+    if (dumateDbPaths.length > 0) {
+      summary.push({ label: "DuMate", status: "detected", detail: "Passive reader (no hook needed)" });
+    }
+  }
+
   // Mimo (mimocode): passive reader — no hook installation needed. Reuses the
   // OpenCode-fork SQLite schema at ~/.local/share/mimocode/mimocode.db
   // (override via MIMO_HOME).
   {
-    const xdgDataHome = process.env.XDG_DATA_HOME || path.join(home, ".local", "share");
-    const mimoHome = process.env.MIMO_HOME || path.join(xdgDataHome, "mimocode");
-    const mimoDbPath = path.join(mimoHome, "mimocode.db");
+    const mimoDbPath = resolveMimoNativeDbPath({ home });
     if (fssync.existsSync(mimoDbPath)) {
       summary.push({ label: "Mimo", status: "detected", detail: "Passive reader (no hook needed)" });
     }
@@ -876,6 +950,18 @@ async function applyIntegrationSetup({
     }
   }
 
+  // Devin CLI (Cognition): passive SQLite reader — no hook installation needed.
+  {
+    const devinDbPath = resolveDevinDbPath(process.env);
+    if (devinDbPath && fssync.existsSync(devinDbPath)) {
+      summary.push({
+        label: "Devin CLI",
+        status: "detected",
+        detail: "Passive reader (no hook needed)",
+      });
+    }
+  }
+
   // Kilo Code VS Code extension (kilocode.kilo-code): passive reader — no hook
   // installation needed. Scans ui_messages.json under every detected VS Code-
   // family install (Code, Cursor, CodeBuddy, Windsurf, …).
@@ -888,6 +974,30 @@ async function applyIntegrationSetup({
         label: "Kilo Code (VS Code extension)",
         status: "detected",
         detail: `Passive reader · ${taskFiles.length} task${taskFiles.length !== 1 ? "s" : ""} in ${ides}`,
+      });
+    }
+  }
+
+  // Cline CLI v3 / desktop app: passive reader — no hook installation needed.
+  // Cline keeps its own data dir (~/.cline/data/sessions, overridable through
+  // CLINE_DIR/CLINE_DATA_DIR/CLINE_SESSION_DATA_DIR); the VS Code extension's
+  // globalStorage layout is a separate, older install we do not read.
+  {
+    const { resolveClineSessionFilesWithStatus } = require("../lib/rollout");
+    const clineScan = resolveClineSessionFilesWithStatus(process.env);
+    const sessionFiles = clineScan.files;
+    if (sessionFiles.length > 0) {
+      summary.push({
+        label: "Cline",
+        status: "detected",
+        detail: `Passive reader · ${sessionFiles.length} transcript${sessionFiles.length !== 1 ? "s" : ""}`,
+      });
+    }
+    for (const failure of clineScan.errors) {
+      summary.push({
+        label: "Cline",
+        status: "error",
+        detail: `Passive reader discovery failed · ${failure.root}: ${failure.error.code ? `${failure.error.code}: ` : ""}${failure.error.message}`,
       });
     }
   }
@@ -917,6 +1027,18 @@ async function applyIntegrationSetup({
     summary.push({ label: "WorkBuddy", status: "installed", detail: "Hooks installed" });
   } else {
     summary.push({ label: "WorkBuddy", status: "skipped", detail: "Config not found" });
+  }
+
+  // WorkBuddy AI: international build, same hook schema, sibling home.
+  const workbuddyAiDirExists = await isDir(context.workbuddyAiDir);
+  if (workbuddyAiDirExists) {
+    await upsertClaudeHook({
+      settingsPath: context.workbuddyAiSettingsPath,
+      hookCommand: context.workbuddyAiHookCommand,
+    });
+    summary.push({ label: "WorkBuddy AI", status: "installed", detail: "Hooks installed" });
+  } else {
+    summary.push({ label: "WorkBuddy AI", status: "skipped", detail: "Config not found" });
   }
 
   const openclawBefore = await probeOpenclawSessionPluginState({
@@ -1070,6 +1192,21 @@ async function previewIntegrations({ context }) {
     });
   } else {
     summary.push({ label: "WorkBuddy", status: "skipped", detail: "Config not found" });
+  }
+
+  const workbuddyAiDirExists = await isDir(context.workbuddyAiDir);
+  if (workbuddyAiDirExists) {
+    const configured = await isClaudeHookConfigured({
+      settingsPath: context.workbuddyAiSettingsPath,
+      hookCommand: context.workbuddyAiHookCommand,
+    });
+    summary.push({
+      label: "WorkBuddy AI",
+      status: "installed",
+      detail: configured ? "Hooks already installed" : "Will install hooks",
+    });
+  } else {
+    summary.push({ label: "WorkBuddy AI", status: "skipped", detail: "Config not found" });
   }
 
   const geminiConfigExists = await isDir(context.geminiConfigDir);
@@ -1239,6 +1376,7 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--no-open") out.noOpen = true;
+    else if (a === "--no-auth") {} // Retired flag kept for older launchers.
     else if (a === "--yes") out.yes = true;
     else if (a === "--dry-run") out.dryRun = true;
     else throw new Error(`Unknown option: ${a}`);
@@ -1259,6 +1397,7 @@ function normalizePlatform(value) {
 }
 
 function buildNotifyHandler({ trackerDir, packageName }) {
+  const { backendFromUrl, captureClaudeBackend, hashClaudeRange } = require("../lib/claude-backend");
   // Keep this file dependency-free: Node built-ins only.
   // It must never block Codex; it spawns sync in the background and exits 0.
   const queueSignalPath = path.join(trackerDir, "notify.signal");
@@ -1332,6 +1471,14 @@ if (debugEnabled) {
   } catch (_) {}
 }
 
+// Capture before the throttle and before spawning sync. Never persist stdin.
+if (source === 'claude') {
+  try { captureClaudeBackend(trackerDir, JSON.parse(fs.readFileSync(0, 'utf8'))); } catch (_) {}
+}
+${backendFromUrl.toString()}
+${hashClaudeRange.toString()}
+${captureClaudeBackend.toString()}
+
 // Throttle spawn: at most once per 20 seconds.
 try {
     const throttlePath = path.join(trackerDir, 'sync.throttle');
@@ -1345,8 +1492,6 @@ try {
     const syncArgs = ['sync', '--auto', '--from-notify', '--source', source];
     if (hasLocalRuntime && hasLocalDeps) {
       spawnDetached([process.execPath, trackerBinPath, ...syncArgs]);
-    } else {
-      spawnDetached(['npx', '--yes', fallbackPkg, ...syncArgs]);
     }
   }
 } catch (_) {}
@@ -1358,7 +1503,7 @@ try {
       ? codeOriginalPath
       : source === 'acode'
         ? acodeOriginalPath
-        : source === 'claude' || source === 'opencode' || source === 'gemini' || source === 'codebuddy' || source === 'workbuddy'
+        : source === 'claude' || source === 'opencode' || source === 'gemini' || source === 'codebuddy' || source === 'workbuddy' || source === 'workbuddy-ai'
           ? null
           : codexOriginalPath;
   if (originalPath) {
@@ -2079,7 +2224,23 @@ async function isDir(p) {
   }
 }
 
+const runtimeInstallInFlight = new Map();
+
 async function installLocalTrackerApp({ appDir }) {
+  const key = path.resolve(appDir);
+  const current = runtimeInstallInFlight.get(key);
+  if (current) return current;
+
+  const install = copyLocalTrackerApp({ appDir });
+  runtimeInstallInFlight.set(key, install);
+  try {
+    return await install;
+  } finally {
+    runtimeInstallInFlight.delete(key);
+  }
+}
+
+async function copyLocalTrackerApp({ appDir }) {
   // Test-only escape hatch: skip the ~10 MB runtime copy (src + dashboard/dist +
   // node_modules) when a test only exercises hook/config/notify wiring. Copying
   // the bundle per test case dominates the init test suite's wall time. Tests
@@ -2088,7 +2249,7 @@ async function installLocalTrackerApp({ appDir }) {
   // Copy the current package's runtime (bin + src) into ~/.tokentracker so notify can run sync without npx.
   const packageRoot = path.resolve(__dirname, "../..");
   const srcFrom = path.join(packageRoot, "src");
-  const binFrom = path.join(packageRoot, "bin", "tracker.js");
+  const binFrom = path.join(packageRoot, "bin");
   const packageJsonFrom = path.join(packageRoot, "package.json");
   const nodeModulesFrom = path.join(packageRoot, "node_modules");
   const dashboardDistFrom = path.join(packageRoot, "dashboard", "dist");
@@ -2105,17 +2266,31 @@ async function installLocalTrackerApp({ appDir }) {
   const nodeModulesTo = path.join(appDir, "node_modules");
   const dashboardDistTo = path.join(appDir, "dashboard", "dist");
 
-  await fs.rm(appDir, { recursive: true, force: true }).catch(() => {});
-  await ensureDir(appDir);
-  await fs.cp(srcFrom, srcTo, { recursive: true });
-  await ensureDir(binToDir);
-  await fs.copyFile(binFrom, binTo);
-  await fs.chmod(binTo, 0o755).catch(() => {});
-  await fs.copyFile(packageJsonFrom, path.join(appDir, "package.json")).catch(() => {});
-  if (await isDir(dashboardDistFrom)) {
-    await fs.cp(dashboardDistFrom, dashboardDistTo, { recursive: true });
+  // Serialize installers: init and desktop startup can overlap. In particular,
+  // one refresh must not prune another writer's atomic temporary files.
+  await ensureDir(path.dirname(appDir));
+  const deadline = Date.now() + 120_000;
+  let lock;
+  while (!(lock = await openLock(`${appDir}.install.lock`, { quietIfLocked: true }))) {
+    if (Date.now() >= deadline) throw new Error("Timed out waiting for local runtime installation");
+    await new Promise((resolve) => setTimeout(resolve, 100));
   }
-  await copyRuntimeDependencies({ from: nodeModulesFrom, to: nodeModulesTo });
+  try {
+    await ensureRuntimeDirectory(appDir);
+    await copyRuntimeTree(srcFrom, srcTo);
+    await copyRuntimeTree(binFrom, binToDir);
+    await fs.chmod(binTo, 0o755).catch(() => {});
+    if (await isDir(dashboardDistFrom)) {
+      await ensureRuntimeDirectory(path.dirname(dashboardDistTo));
+      await copyRuntimeTree(dashboardDistFrom, dashboardDistTo);
+    } else {
+      await fs.rm(path.dirname(dashboardDistTo), { recursive: true, force: true });
+    }
+    await copyRuntimeDependencies({ from: nodeModulesFrom, to: nodeModulesTo });
+    await copyRuntimeTree(packageJsonFrom, path.join(appDir, "package.json"));
+  } finally {
+    await lock.release();
+  }
 }
 
 async function pathsPointToSameLocation(a, b) {
@@ -2151,7 +2326,7 @@ async function runFirstSyncAndRead({ trackerBinPath, trackerDir, packageName }) 
   const hasLocalRuntime = typeof trackerBinPath === "string" && fssync.existsSync(trackerBinPath);
   const cmd = hasLocalRuntime
     ? [process.execPath, trackerBinPath, ...argv]
-    : ["npx", "--yes", fallbackPkg, ...argv];
+    : [process.execPath, path.join(__dirname, "../../bin/tracker.js"), ...argv];
 
   await new Promise((resolve) => {
     let settled = false;
@@ -2224,15 +2399,13 @@ function readFirstSyncTotals(trackerDir) {
 }
 
 async function copyRuntimeDependencies({ from, to }) {
-  try {
-    const st = await fs.stat(from);
-    if (!st.isDirectory()) return;
-  } catch (_e) {
+  if (!(await isDir(from))) {
+    await fs.rm(to, { recursive: true, force: true });
     return;
   }
 
   try {
-    await fs.cp(from, to, { recursive: true });
+    await copyRuntimeTree(from, to);
   } catch (_e) {
     // Best-effort: missing dependencies will fall back to npx at notify time.
   }

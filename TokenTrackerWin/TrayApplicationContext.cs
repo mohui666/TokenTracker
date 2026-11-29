@@ -19,9 +19,12 @@ internal sealed class TrayApplicationContext : ApplicationContext
         ?? System.Windows.Threading.Dispatcher.CurrentDispatcher;
     private readonly NotifyIcon _trayIcon;
     private readonly ServerManager _server = new();
+    private readonly WidgetWebViewEnvironment _widgetWebViewEnvironment = new();
     private readonly UsagePoller _poller;
     private DashboardWindow? _dashboard;
     private PetWindow? _petWindow;
+    private QuotaWidgetWindow? _quotaWindow;
+    private readonly ToolStripMenuItem _quotaItem;
 
     private readonly ContextMenuStrip _menu;
     private readonly TrayMenuRenderer _menuRenderer;
@@ -40,7 +43,9 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private readonly ToolStripMenuItem _petCharacterEmber;
     private readonly ToolStripMenuItem _petCharacterBot;
     private readonly ToolStripMenuItem _startupItem;
-    private readonly ToolStripMenuItem _checkUpdatesItem;
+    private readonly ToolStripMenuItem _silentItem;
+    private readonly bool _silentEffective;
+
 
     // Right-click-the-pet context menu (separate ToolStrip items — an item can't
     // live in two menus at once).
@@ -72,30 +77,29 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private Font? _menuFont;
     private Font? _summaryFont;
 
-    private readonly UpdateChecker _updateChecker = new();
-    private UpdateStrings _updateStrings = UpdateStrings.For(NativeLocalization.CurrentResolvedLocale);
-    private bool _updateBalloonShown;
 
-    // Lightweight UI-thread tick so the tooltip follows a currency change within a
-    // couple of seconds without needing a right-click. Cheap: it only touches the
-    // WebView (to read the currency) once the dashboard has been opened.
+
+
+    // Theme and tray state refresh independently of WebView script execution.
     private readonly System.Windows.Forms.Timer _refreshTimer = new() { Interval = 2000 };
     private readonly System.Windows.Forms.Timer _syncTimer = new() { Interval = 5 * 60 * 1000 };
-    // WebView currency reads are asynchronous. Timer ticks, menu opens, and
-    // poller callbacks can arrive while one read is still pending; keep one
-    // pass active and request one follow-up pass for the newest stats instead
-    // of stacking ExecuteScript calls on the WebView renderer.
+    // Coalesce timer, menu, and poller callbacks into the latest summary.
     private Task? _summaryRefreshTask;
     private bool _summaryRefreshRequested;
+    private (string Symbol, decimal Rate) _summaryCurrency = Currency.ReadPersisted() ?? ("$", 1m);
+    private int _currencyReadRevision;
 
-    public TrayApplicationContext(bool showPetOnLaunch = false)
+    public TrayApplicationContext(bool showPetOnLaunch = false, bool silentEffective = false)
     {
+        _silentEffective = silentEffective;
         _poller = new UsagePoller(() => _server.BaseUrl);
+        SystemEvents.UserPreferenceChanged += OnSystemUserPreferenceChanged;
         _menuRenderer = new TrayMenuRenderer(_menuPalette);
 
         _summaryItem = CreateMenuItem("", (_, _) => OpenDashboard());
         _openDashboardItem = CreateMenuItem("", (_, _) => OpenDashboard());
         _syncItem = CreateMenuItem("", (_, _) => _server.TriggerSync());
+        _quotaItem = CreateMenuItem("", (_, _) => ToggleQuota());
         _petItem = CreateMenuItem("", (_, _) => TogglePet());
         _petSizeSmall = CreateMenuItem("", (_, _) => SetPetSize(PetWindow.SizeSmall));
         _petSizeMedium = CreateMenuItem("", (_, _) => SetPetSize(PetWindow.SizeMedium));
@@ -161,7 +165,10 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _startupItem = CreateMenuItem("", OnToggleStartup);
         _startupItem.Checked = LaunchAtStartup.IsEnabled;
         _startupItem.CheckOnClick = false;
-        _checkUpdatesItem = CreateMenuItem("", (_, _) => OnCheckUpdatesClicked());
+        _silentItem = CreateMenuItem("", OnToggleSilentStart);
+        _silentItem.Checked = SilentStart.Enabled;
+        _silentItem.CheckOnClick = false;
+
         _starItem = CreateMenuItem("", (_, _) => OpenInBrowser(Constants.GitHubUrl));
         _quitItem = CreateMenuItem("", (_, _) => Quit());
 
@@ -180,12 +187,14 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _menu.Items.Add(CreateSeparator());
         _menu.Items.Add(_openDashboardItem);
         _menu.Items.Add(_syncItem);
+        _menu.Items.Add(_quotaItem);
         _menu.Items.Add(_petItem);
         _menu.Items.Add(_petSizeItem);
         _menu.Items.Add(_petCharacterItem);
         _menu.Items.Add(CreateSeparator());
         _menu.Items.Add(_startupItem);
-        _menu.Items.Add(_checkUpdatesItem);
+        _menu.Items.Add(_silentItem);
+
         _menu.Items.Add(_starItem);
         _menu.Items.Add(CreateSeparator());
         _menu.Items.Add(_quitItem);
@@ -224,38 +233,45 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _server.SyncCompleted += OnSyncCompleted;
         _poller.StatsUpdated += OnStatsUpdated;
         _poller.LimitsUpdated += OnLimitsUpdated;
+        _poller.LimitsFailed += () => PostToUi(() => _quotaWindow?.MarkFailed());
         _refreshTimer.Tick += (_, _) => RefreshSummary();
         _syncTimer.Tick += (_, _) => TriggerBackgroundSync();
         _refreshTimer.Start();
         _ = _server.EnsureServerRunningAsync();
 
-        // Click-to-update: keep the menu item in sync with the checker, quit when it's
-        // ready to hand off to the installer, and run one quiet check on launch. The
-        // checker self-skips dev builds; installed builds auto-install when enabled.
-        _updateChecker.Changed += () => PostToUi(() =>
-        {
-            RefreshUpdateMenuItem();
-            PushDashboardNativeSettings();
-        });
-        _updateChecker.QuitRequested += () => PostToUi(Quit);
-        _ = _updateChecker.CheckAsync(silent: true);
-
-        // The desktop pet is the app's visible presence now — the dashboard no longer
-        // auto-opens. A stored preference (user toggled the pet at least once) always
-        // wins; only first launches fall back to the show-on-manual-run default.
+        // A stored preference (user toggled the pet at least once) always wins;
+        // only first launches fall back to the show-on-manual-run default.
         // Deferred onto the dispatcher so it shows once the message pump is running.
-        if (PetWindow.StoredVisible ?? showPetOnLaunch)
+        _quotaWindow = new QuotaWidgetWindow(_server, OpenDashboard, _widgetWebViewEnvironment);
+        _quotaWindow.EnabledChanged += () => { _quotaItem.Checked = _quotaWindow.Enabled; UpdateLimitsPolling(); };
+        _quotaItem.Checked = _quotaWindow.Enabled;
+        if (_quotaWindow.Enabled)
+            _uiDispatcher.BeginInvoke(new Action(() => { _quotaWindow.SetEnabled(true); UpdateLimitsPolling(); _poller.RefreshNow(); }));
+
+        if (!_silentEffective && (PetWindow.StoredVisible ?? showPetOnLaunch))
         {
             _uiDispatcher.BeginInvoke(new Action(() =>
             {
                 EnsurePet();
                 _petWindow!.ShowPet();
                 _poller.IncludeRichStats = true;   // gather the pet's quip-pool stats
-                _poller.IncludeLimits = true;
+                UpdateLimitsPolling();
                 UpdatePetMenuText();
                 RefreshSummary();
             }));
         }
+    }
+
+    private void UpdateLimitsPolling() => _poller.IncludeLimits = _petWindow?.IsVisible == true || _quotaWindow?.Enabled == true;
+
+    private void ToggleQuota()
+    {
+        _quotaWindow ??= new QuotaWidgetWindow(_server, OpenDashboard, _widgetWebViewEnvironment);
+        _quotaWindow.SetEnabled(!_quotaWindow.Enabled);
+        _quotaItem.Checked = _quotaWindow.Enabled;
+        if (_lastLimitsJson is not null) _quotaWindow.ApplyLimits(_lastLimitsJson);
+        UpdateLimitsPolling();
+        if (_quotaWindow.Enabled) _poller.RefreshNow();
     }
 
     private ToolStripMenuItem CreateMenuItem(string text, EventHandler onClick)
@@ -308,7 +324,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private void ApplyLocaleToMenu()
     {
         _strings = TrayStrings.For(NativeLocalization.ResolveLocale(_localePreference));
-        _updateStrings = UpdateStrings.For(NativeLocalization.ResolveLocale(_localePreference));
+
 
         _menuFont?.Dispose();
         _summaryFont?.Dispose();
@@ -320,6 +336,8 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _summaryItem.Text = $"{_strings.TodayTitle}: {_strings.NoData}";
         _openDashboardItem.Text = _strings.OpenDashboard;
         _syncItem.Text = _strings.SyncNow;
+        _quotaItem.Text = _strings.DesktopQuota;
+        _quotaWindow?.ApplyLocale(NativeLocalization.ResolveLocale(_localePreference));
         UpdatePetMenuText();
         _petSizeItem.Text = _strings.PetSize;
         _petSizeSmall.Text = _strings.SizeSmall;
@@ -349,9 +367,10 @@ internal sealed class TrayApplicationContext : ApplicationContext
         UpdatePetSizeChecks();
         UpdatePetCharacterChecks();
         _startupItem.Text = _strings.LaunchAtLogin;
+        _silentItem.Text = _strings.SilentStart;
         _starItem.Text = _strings.StarOnGitHub;
         _quitItem.Text = _strings.Quit;
-        RefreshUpdateMenuItem();
+
 
         ApplyThemeToMenu();
 
@@ -386,6 +405,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private void ApplyThemePreference(string preference)
     {
         var normalized = NativeTheme.NormalizePreference(preference);
+        _quotaWindow?.ApplyTheme(NativeTheme.ResolveIsLight(normalized));
         var nextPalette = TrayMenuRenderer.PaletteFor(NativeTheme.ResolveIsLight(normalized));
         if (_themePreference == normalized && _menuPalette == nextPalette) return;
 
@@ -403,6 +423,12 @@ internal sealed class TrayApplicationContext : ApplicationContext
         ApplyThemePreference(preference);
     }
 
+    private void OnSystemUserPreferenceChanged(object? sender, UserPreferenceChangedEventArgs e)
+    {
+        if (e.Category is not (UserPreferenceCategory.Color or UserPreferenceCategory.General)) return;
+        PostToUi(RefreshThemeFromDashboard);
+    }
+
     private async void RefreshLocaleFromDashboard()
     {
         var preference = _dashboard is not null
@@ -416,11 +442,13 @@ internal sealed class TrayApplicationContext : ApplicationContext
         ApplyLocaleToMenu();
     }
 
-    private void OpenDashboard()
+    public void ActivateDashboard() => PostToUi(OpenDashboard);
+
+    internal void OpenDashboard() => PostToUi(() =>
     {
         EnsureDashboard();
         _dashboard!.ShowDashboard();
-    }
+    });
 
     private void ToggleDashboard()
     {
@@ -437,7 +465,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         // The pet's quip pool needs the heatmap + model-breakdown stats; only gather them
         // (two extra calls per poll) while the pet is actually on screen.
         _poller.IncludeRichStats = _petWindow.IsVisible;
-        _poller.IncludeLimits = _petWindow.IsVisible;
+        UpdateLimitsPolling();
         if (_petWindow.IsVisible)
         {
             RefreshSummary();      // push the current numbers right away
@@ -449,7 +477,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private void EnsurePet()
     {
         if (_petWindow is not null) return;
-        _petWindow = new PetWindow(_server);
+        _petWindow = new PetWindow(_server, _widgetWebViewEnvironment);
         // Right-clicking the pet pops a context menu (open dashboard / size / close).
         _petWindow.ContextMenuRequested += () => PostToUi(ShowPetContextMenu);
     }
@@ -606,7 +634,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _petWindow.HidePet();
         _petWindow.StoreVisible(false);
         _poller.IncludeRichStats = false;   // stop gathering the pet-only stats
-        _poller.IncludeLimits = false;
+        UpdateLimitsPolling();
         UpdatePetMenuText();
         PushDashboardPetSettings();
     }
@@ -622,7 +650,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         // it natively so a future cold-launched pet shows the same unit before the
         // dashboard exists. CurrencyChanged only fires once the page is loaded, so the
         // read here is real (never the transient USD default).
-        _dashboard.CurrencyChanged += () => PostToUi(() => { RefreshSummary(); PersistCurrencyFromDashboard(); });
+        _dashboard.CurrencyChanged += () => PostToUi(PersistCurrencyFromDashboard);
         _dashboard.LocaleChanged += () => PostToUi(RefreshLocaleFromDashboard);
         _dashboard.ThemeChanged += () => PostToUi(RefreshThemeFromDashboard);
         _dashboard.PetSettingsRequested += () => PostToUi(PushDashboardPetSettings);
@@ -662,7 +690,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
                     _petWindow!.ShowPet();
                     _petWindow.StoreVisible(true);
                     _poller.IncludeRichStats = true;
-                    _poller.IncludeLimits = true;
+                    UpdateLimitsPolling();
                     _poller.RefreshNow();
                 }
                 else
@@ -670,7 +698,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
                     _petWindow!.HidePet();
                     _petWindow.StoreVisible(false);
                     _poller.IncludeRichStats = false;
-                    _poller.IncludeLimits = false;
+                    UpdateLimitsPolling();
                 }
                 UpdatePetMenuText();
                 // Echo the applied state back; the size/character cases push inside
@@ -710,31 +738,21 @@ internal sealed class TrayApplicationContext : ApplicationContext
     {
         if (_dashboard is null) return;
 
-        string? updateStatus = _updateChecker.State switch
-        {
-            UpdateChecker.UpdateState.Checking => _updateStrings.Checking,
-            UpdateChecker.UpdateState.UpdateAvailable => string.Format(
-                _updateStrings.UpdateNow, _updateChecker.LatestVersion ?? ""),
-            UpdateChecker.UpdateState.Downloading => string.Format(
-                _updateStrings.Downloading, _updateChecker.ProgressPercent),
-            UpdateChecker.UpdateState.Installing => _updateStrings.Installing,
-            _ => null,
-        };
-
         _dashboard.PushNativeSettings(new
         {
             platform = "windows",
-            autoUpdateEnabled = _updateChecker.AutoUpdateEnabled,
+
             launchAtLogin = LaunchAtStartup.IsEnabled,
             // Startup can still be toggled from the tray menu; keep the
             // macOS-specific settings row out of the Windows page.
             launchAtLoginSupported = false,
-            updateStatus,
-            updateBusy = _updateChecker.State is UpdateChecker.UpdateState.Checking
-                or UpdateChecker.UpdateState.Downloading
-                or UpdateChecker.UpdateState.Installing,
+            // Unlike startup, Silent Start is offered in the panel as well as
+            // the tray menu.
+            launchSilently = SilentStart.Enabled,
+            launchSilentlySupported = true,
+
             isSyncing = _isSyncing,
-            version = _updateChecker.CurrentVersion,
+            version = typeof(TrayApplicationContext).Assembly.GetName().Version?.ToString(3) ?? "0.0.0",
             // These capabilities are macOS-only. Omitting their controls keeps the
             // Windows settings page focused on features that are actually supported.
             dynamicIslandSupported = false,
@@ -746,13 +764,24 @@ internal sealed class TrayApplicationContext : ApplicationContext
     {
         switch (key)
         {
-            case "autoUpdateEnabled" when value is bool enabled:
-                _updateChecker.AutoUpdateEnabled = enabled;
-                break;
             case "launchAtLogin" when value is bool launch:
                 if (launch) LaunchAtStartup.Enable();
                 else LaunchAtStartup.Disable();
                 break;
+            case "launchSilently" when value is bool silent:
+                // The tray menu is a persistent WinForms object (unlike the macOS
+                // rebuild-per-open menu): keep its check in step with
+                // dashboard-driven changes so the next click toggles, not reverts —
+                // but only reflect state that actually persisted to disk.
+                if (SilentStart.Set(silent))
+                    _silentItem.Checked = silent;
+                break;
+            case TokenUnits.SettingKey when value is string unitSystem:
+                // Display-only preference: persist it, then re-render the tray summary
+                // and pet so they pick up 万/亿 vs K/M/B without waiting for a poll.
+                TokenUnits.Store(unitSystem);
+                RefreshSummary();
+                return;
             default:
                 return;
         }
@@ -765,9 +794,6 @@ internal sealed class TrayApplicationContext : ApplicationContext
         {
             case "syncNow":
                 _server.TriggerSync();
-                break;
-            case "checkForUpdates":
-                OnCheckUpdatesClicked();
                 break;
             case "openAbout":
                 OpenInBrowser(Constants.GitHubUrl);
@@ -784,94 +810,16 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _startupItem.Checked = LaunchAtStartup.IsEnabled;
     }
 
-    /// <summary>
-    /// Tray "Check for Updates" / "Update to vX". When a prior (silent) check already
-    /// found a version, the item IS the update action — go straight to download+install.
-    /// Otherwise run a manual check and report the outcome via a dialog.
-    /// </summary>
-    private void OnCheckUpdatesClicked()
+    private void OnToggleSilentStart(object? sender, EventArgs e)
     {
-        switch (_updateChecker.State)
-        {
-            case UpdateChecker.UpdateState.UpdateAvailable:
-                _ = _updateChecker.DownloadAndInstallAsync();
-                break;
-            case UpdateChecker.UpdateState.Idle:
-                _ = RunManualCheckAsync();
-                break;
-            // Checking / Downloading / Installing: already busy — ignore the click.
-        }
-    }
-
-    private async Task RunManualCheckAsync()
-    {
-        var outcome = await _updateChecker.CheckAsync(silent: false);
-        switch (outcome)
-        {
-            case UpdateChecker.CheckOutcome.UpdateAvailable:
-                var confirm = MessageBox.Show(
-                    string.Format(_updateStrings.UpdateFoundPrompt, _updateChecker.LatestVersion, _updateChecker.CurrentVersion),
-                    _updateStrings.UpdateFoundTitle,
-                    MessageBoxButtons.YesNo, MessageBoxIcon.Information);
-                if (confirm == DialogResult.Yes) _ = _updateChecker.DownloadAndInstallAsync();
-                break;
-            case UpdateChecker.CheckOutcome.UpToDate:
-                MessageBox.Show(
-                    string.Format(_updateStrings.UpToDateMessage, _updateChecker.CurrentVersion),
-                    _updateStrings.UpToDateTitle,
-                    MessageBoxButtons.OK, MessageBoxIcon.Information);
-                break;
-            case UpdateChecker.CheckOutcome.Failed:
-                MessageBox.Show(
-                    _updateStrings.ErrorMessage, _updateStrings.ErrorTitle,
-                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                break;
-            // Skipped: nothing to report.
-        }
-    }
-
-    /// <summary>Reflect the checker's state in the menu item label + enabled state, and
-    /// fire a one-time balloon when a background check surfaces a new version.</summary>
-    private void RefreshUpdateMenuItem()
-    {
-        switch (_updateChecker.State)
-        {
-            case UpdateChecker.UpdateState.Checking:
-                _checkUpdatesItem.Text = _updateStrings.Checking;
-                _checkUpdatesItem.Enabled = false;
-                break;
-            case UpdateChecker.UpdateState.UpdateAvailable:
-                _checkUpdatesItem.Text = string.Format(_updateStrings.UpdateNow, _updateChecker.LatestVersion);
-                _checkUpdatesItem.Enabled = true;
-                if (_updateChecker.AutoUpdateEnabled && _updateChecker.State == UpdateChecker.UpdateState.UpdateAvailable)
-                {
-                    // An enabled automatic check will immediately start the
-                    // background installer, so a "click the tray to update"
-                    // balloon would be both noisy and misleading.
-                    break;
-                }
-                if (!_updateBalloonShown)
-                {
-                    _updateBalloonShown = true;
-                    _trayIcon.ShowBalloonTip(5000, Constants.AppDisplayName,
-                        string.Format(_updateStrings.NewVersionBalloon, _updateChecker.LatestVersion),
-                        ToolTipIcon.Info);
-                }
-                break;
-            case UpdateChecker.UpdateState.Downloading:
-                _checkUpdatesItem.Text = string.Format(_updateStrings.Downloading, _updateChecker.ProgressPercent);
-                _checkUpdatesItem.Enabled = false;
-                break;
-            case UpdateChecker.UpdateState.Installing:
-                _checkUpdatesItem.Text = _updateStrings.Installing;
-                _checkUpdatesItem.Enabled = false;
-                break;
-            default: // Idle
-                _checkUpdatesItem.Text = _updateStrings.CheckForUpdates;
-                _checkUpdatesItem.Enabled = true;
-                break;
-        }
-        _checkUpdatesItem.ForeColor = _checkUpdatesItem.Enabled ? _menuPalette.Text : _menuPalette.DisabledText;
+        var value = !_silentItem.Checked;
+        // Only reflect the new state when the write landed; the echo below still
+        // carries the stored value so an open dashboard converges on truth.
+        if (SilentStart.Set(value))
+            _silentItem.Checked = value;
+        // Echo to an open dashboard so the panel toggle stays in step
+        // (no-op when the dashboard is closed).
+        PushDashboardNativeSettings();
     }
 
     private void OnServerStatusChanged(ServerManager.ServerStatus status)
@@ -914,7 +862,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private void OnSyncCompleted()
     {
         _isSyncing = false;
-        _poller.RefreshNow();
+        _poller.RefreshNow(forceAccount: false);
         PostToUi(() =>
         {
             _petWindow?.ApplySyncing(false);
@@ -936,6 +884,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         {
             _lastLimitsJson = limitsJson;
             _petWindow?.ApplyLimits(limitsJson);
+            _quotaWindow?.ApplyLimits(limitsJson);
         });
     }
 
@@ -966,29 +915,23 @@ internal sealed class TrayApplicationContext : ApplicationContext
         }
     }
 
-    private async Task RefreshSummaryOnceAsync()
+    private Task RefreshSummaryOnceAsync()
     {
-        // Convert USD → the dashboard's chosen currency. Reading the currency is a
-        // WebView2 ExecuteScript round-trip — the 2s _refreshTimer would otherwise
-        // poke the WebView forever, even while the window is hidden. Currency
-        // changes originate in the (visible) dashboard and already arrive via
-        // CurrencyChanged → persisted, so a hidden window can safely serve the
-        // natively-cached symbol/rate (which also covers a cold-launched pet).
-        var (symbol, rate) = IsDashboardOpen()
-            ? await _dashboard!.ReadCurrencyAsync()
-            : Currency.ReadPersisted() ?? ("$", 1m);
+        // CurrencyChanged reads once when the value changes or the page loads.
+        var (symbol, rate) = _summaryCurrency;
         // Push currency + language to the pet even before the first usage poll lands, so
         // a freshly launched pet never sits in default USD/English until polling finishes
         // (connection state is owned by OnServerStatusChanged).
         _petWindow?.ApplyCurrency(symbol, rate);
         _petWindow?.ApplyLocale(NativeLocalization.ResolveLocale(_localePreference));
+        _petWindow?.ApplyTokenUnitSystem(TokenUnits.Current);
         _petWindow?.ApplyLimits(_lastLimitsJson);
 
         if (_lastStats is not { } s)
         {
             _petWindow?.ApplyStats(default);
             _summaryItem.Text = $"{_strings.TodayTitle}: {_strings.NoData}";
-            return;
+            return Task.CompletedTask;
         }
 
         // Feed the floating pet the SAME numbers the tray shows (same poller, same moment).
@@ -997,12 +940,13 @@ internal sealed class TrayApplicationContext : ApplicationContext
         var cost = symbol + (s.TodayCostUsd * rate).ToString("0.00", CultureInfo.InvariantCulture);
         var text = s.TodayTokens <= 0
             ? $"{_strings.TodayTitle}: {_strings.NoData}"
-            : $"{_strings.TodayTitle}: {UsagePoller.FormatTokens(s.TodayTokens)} {_strings.TokensUnit} · {cost}";
+            : $"{_strings.TodayTitle}: {UsagePoller.FormatTokens(s.TodayTokens, TokenUnits.UsesChinese)} {_strings.TokensUnit} · {cost}";
 
         _summaryItem.Text = text;
         // The tray-icon tooltip stays the app name (set once in the ctor). The floating
         // pet now surfaces live usage, so the hover tooltip no longer mirrors the summary.
         RefreshTrayIconForTheme();
+        return Task.CompletedTask;
     }
 
     /// <summary>Cache the dashboard's current currency natively so a cold-launched pet
@@ -1018,8 +962,13 @@ internal sealed class TrayApplicationContext : ApplicationContext
         try
         {
             if (_dashboard is null) return;
-            var (symbol, rate) = await _dashboard.ReadCurrencyAsync();
+            var revision = ++_currencyReadRevision;
+            var currency = await _dashboard.ReadCurrencyAsync();
+            if (revision != _currencyReadRevision || currency is null) return;
+            var (symbol, rate) = currency.Value;
+            _summaryCurrency = (symbol, rate);
             Currency.Persist(symbol, rate);
+            RefreshSummary();
         }
         catch (Exception ex)
         {
@@ -1097,6 +1046,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
 
     private void Quit()
     {
+        _quotaWindow?.Shutdown();
         _refreshTimer.Stop();
         _syncTimer.Stop();
         _trayIcon.Visible = false;
@@ -1111,7 +1061,9 @@ internal sealed class TrayApplicationContext : ApplicationContext
         {
             _refreshTimer.Dispose();
             _syncTimer.Dispose();
+
             _poller.Dispose();
+            SystemEvents.UserPreferenceChanged -= OnSystemUserPreferenceChanged;
             _server.Dispose();
             _trayIcon.Dispose();
             _menu.Dispose();
@@ -1120,6 +1072,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
             _summaryFont?.Dispose();
             _dashboard?.Shutdown();   // WPF Window has no Dispose; really close it
             _petWindow?.Shutdown();
+            _quotaWindow?.Shutdown();
         }
         base.Dispose(disposing);
     }

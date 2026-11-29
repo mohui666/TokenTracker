@@ -33,7 +33,7 @@ function usageJsonFor({ nowMs = Date.now(), periods } = {}) {
 
 function mockRunner({ which = true, usageStdout = "", usageStatus = 0, plansStdout = "{}" } = {}) {
   return (command, args) => {
-    if (command === "which") {
+    if (command === "which" || command === "where") {
       return which
         ? { status: 0, stdout: "/usr/local/bin/arkcli\n", stderr: "" }
         : { status: 1, stdout: "", stderr: "" };

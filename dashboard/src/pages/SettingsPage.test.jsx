@@ -1,7 +1,7 @@
 import React from "react";
 import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useLocation, useNavigate } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { SettingsPage } from "./SettingsPage.jsx";
 
@@ -17,6 +17,10 @@ const nativeSettingsMock = vi.hoisted(() => ({
 
 const proxySettingsMock = vi.hoisted(() => ({
   available: false,
+}));
+const profileSettingsMock = vi.hoisted(() => ({
+  settings: { enabled: false, signedIn: false, userId: "shared-settings-user" },
+  hook: vi.fn(), accountReceived: null, cloudReceived: null, cloudActive: null, navigate: null,
 }));
 
 const LABELS = {
@@ -35,6 +39,7 @@ const LABELS = {
   "settings.section.labs.description": "Experimental insights",
   "settings.section.network": "Network",
   "settings.section.network.description": "Proxy configuration",
+  "limits.provider.customCredits": "Custom credit service",
   "settings.limits.providers": "Providers",
   "limits.settings.display_mode_label": "Usage Display",
   "settings.menubar.toastOnReset": "Toast on limits reset",
@@ -125,10 +130,16 @@ vi.mock("../components/settings/Controls.jsx", () => ({
   ),
 }));
 
+function Location() {
+  const location = useLocation();
+  profileSettingsMock.navigate = useNavigate();
+  return <output data-testid="location">{location.pathname + location.search}</output>;
+}
 function renderSettings(initialPath = "/settings") {
   return render(
-    <MemoryRouter initialEntries={[initialPath]}>
+    <MemoryRouter initialEntries={Array.isArray(initialPath) ? initialPath : [initialPath]}>
       <SettingsPage />
+      <Location />
     </MemoryRouter>,
   );
 }
@@ -143,6 +154,10 @@ describe("SettingsPage category navigation", () => {
     };
     nativeSettingsMock.setSetting.mockReset();
     proxySettingsMock.available = false;
+    profileSettingsMock.hook.mockReset();
+    profileSettingsMock.accountReceived = null;
+    profileSettingsMock.cloudReceived = null;
+    profileSettingsMock.cloudActive = null;
   });
 
   it("hides macOS reset controls on Windows before native settings arrive", () => {
@@ -186,6 +201,10 @@ describe("SettingsPage category navigation", () => {
     expect(appearancePanel).toHaveAttribute("hidden");
     expect(labsPanel).not.toHaveAttribute("hidden");
   });
+
+
+
+
 
   it("omits the network category when the local proxy API is unavailable", () => {
     proxySettingsMock.available = false;
@@ -254,12 +273,13 @@ describe("SettingsPage category navigation", () => {
   it("groups display mode and reset feedback above the provider list", () => {
     renderSettings("/settings?section=limits");
 
-    const [settingsCard, providersCard] = screen.getAllByTestId("section-card");
+    const [settingsCard, customCard, providersCard] = screen.getAllByTestId("section-card");
     expect(settingsCard.dataset.sectionCardTitle).toBe("Usage & Limits");
     expect(within(settingsCard).getByTestId("limits-mode")).toBeInTheDocument();
     expect(within(settingsCard).getByRole("switch", { name: "Toast on limits reset" })).toBeInTheDocument();
     expect(within(settingsCard).getByRole("switch", { name: "Confetti on limits reset" })).toBeInTheDocument();
 
+    expect(customCard.dataset.sectionCardTitle).toBe("Custom credit service");
     expect(providersCard.dataset.sectionCardTitle).toBe("Providers");
     expect(within(providersCard).getByTestId("limits-content")).toBeInTheDocument();
   });

@@ -111,5 +111,19 @@
   "share.card.annual.estimated_cost": "推定コスト",
   "share.card.annual.longest_streak": "最長連続",
   "share.card.annual.days_count": "{{days}} 日",
-  "share.card.annual.top_model": "人気モデル"
+  "share.card.annual.top_model": "人気モデル",
+  "limits.settings.bulk_visibility": "プロバイダーの表示",
+  "limits.settings.enabled_count": "{{total}} 個中 {{enabled}} 個のプロバイダーが有効",
+  "limits.settings.enable_all": "すべて有効にする",
+  "limits.settings.disable_all": "すべて無効にする",
+  "leaderboard.column.total": "合計",
+  "leaderboard.column.kimi": "Kimi",
+  "limits.zcode.reset_bank.batch": "{{time}} ×{{count}}",
+  "limits.zcode.reset_bank.title": "使用枠のリセット",
+  "limits.zcode.reset_bank.count": "{{count}} 回利用可能",
+  "limits.zcode.reset_bank.earliest": "最も早い有効期限: {{time}}",
+  "limits.zcode.start_grants": "Start プラン",
+  "limits.zcode.grant_amount": "残り {{remaining}} / {{total}} トークン",
+  "limits.zcode.other_region.title": "{{region}} · {{plan}}",
+  "limits.zcode.other_region.snapshot": "ZCodeログのスナップショット({{time}})"
 }

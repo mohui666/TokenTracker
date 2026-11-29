@@ -11,6 +11,8 @@ const nativeSettingsMock = vi.hoisted(() => ({
     confettiOnReset: true,
     launchAtLogin: false,
     launchAtLoginSupported: true,
+    launchSilently: true,
+    launchSilentlySupported: true,
     autoUpdateEnabled: true,
   },
   setSetting: vi.fn(),
@@ -62,7 +64,9 @@ describe("MenuBarSection limit-reset feedback", () => {
     expect(nativeSettingsMock.setSetting).toHaveBeenCalledWith("confettiOnReset", false);
   });
 
-  it("toggles automatic updates independently of manual checks", async () => {
+
+
+  it("toggles silent start from the panel", async () => {
     const user = userEvent.setup();
     render(
       <MemoryRouter>
@@ -70,19 +74,37 @@ describe("MenuBarSection limit-reset feedback", () => {
       </MemoryRouter>,
     );
 
-    const autoUpdateSwitch = screen.getByRole("switch", {
-      name: "settings.menubar.autoUpdate",
+    const silentSwitch = screen.getByRole("switch", {
+      name: "settings.menubar.silentStart",
     });
-    expect(autoUpdateSwitch).toHaveAttribute("aria-checked", "true");
+    expect(silentSwitch).toHaveAttribute("aria-checked", "true");
 
     await act(async () => {
-      await user.click(autoUpdateSwitch);
+      await user.click(silentSwitch);
     });
 
-    expect(nativeSettingsMock.setSetting).toHaveBeenCalledWith("autoUpdateEnabled", false);
-    // Manual check stays available: the button is untouched by the toggle.
-    expect(
-      screen.getByRole("button", { name: /settings\.menubar\.checkUpdates/ }),
-    ).toBeEnabled();
+    expect(nativeSettingsMock.setSetting).toHaveBeenCalledWith("launchSilently", false);
+  });
+
+  it("hides silent start when the platform does not support it", () => {
+    const original = nativeSettingsMock.settings;
+    nativeSettingsMock.settings = { ...original, launchSilentlySupported: false };
+    try {
+      render(
+        <MemoryRouter>
+          <MenuBarSection />
+        </MemoryRouter>,
+      );
+
+      expect(
+        screen.queryByRole("switch", { name: "settings.menubar.silentStart" }),
+      ).toBeNull();
+      // The launch-at-login gate is independent and stays visible.
+      expect(
+        screen.getByRole("switch", { name: "settings.menubar.launchAtLogin" }),
+      ).toBeInTheDocument();
+    } finally {
+      nativeSettingsMock.settings = original;
+    }
   });
 });

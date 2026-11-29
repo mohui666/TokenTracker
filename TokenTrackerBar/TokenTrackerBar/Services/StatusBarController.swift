@@ -48,10 +48,6 @@ final class StatusBarController: NSObject {
     )
     private let confettiController = ScreenConfettiOverlayController()
     private var cancellables = Set<AnyCancellable>()
-    /// While the status-item menu is open, refreshes the “Check for Updates” row when download/check status changes.
-    private var updateMenuStatusObserver: NSObjectProtocol?
-    private weak var trackedStatusMenu: NSMenu?
-    private static let updateMenuItemTag = 4_242
 
     private let menuBarHeight: CGFloat = 22
     private let menuBarIconSize = NSSize(width: 22, height: 22)
@@ -151,7 +147,7 @@ final class StatusBarController: NSObject {
         if popover.isShown {
             popover.performClose(nil)
         }
-        popoverAnchorWindow?.orderOut(nil)
+        discardPopoverAnchorWindow()
     }
 
     /// React to setting changes pushed by the dashboard SettingsPage via NativeBridge.
@@ -172,10 +168,17 @@ final class StatusBarController: NSObject {
     }
 
     static let hideMenuBarIconKey = "HideMenuBarIcon"
+    static let launchSilentlyKey = "LaunchSilently"
     private static let hideIconPromptShownKey = "HideMenuBarIconPromptShown"
 
     static func setMenuBarIconHidden(_ hidden: Bool) {
         instance?.updateMenuBarIconVisibility(userRequestedHide: hidden)
+    }
+
+    /// Single write path for the Silent Start preference, shared by the
+    /// status-bar menu toggle and the dashboard panel bridge (spec §5.3).
+    static func setSilentStart(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: launchSilentlyKey)
     }
 
     /// One-time native prompt after the island is enabled: offer to hide the
@@ -232,10 +235,17 @@ final class StatusBarController: NSObject {
         }
         let islandEnabled = UserDefaults.standard.bool(forKey: DynamicIslandController.enabledDefaultsKey)
         // Never leave the user with zero UI: only hide menu bar icon if Dynamic Island is active.
+        let wasVisible = statusItem.isVisible
         statusItem.isVisible = MenuBarSurfacePolicy.isIconVisible(
             hideRequested: hideRequested,
             islandEnabled: islandEnabled
         )
+        animator?.updatesButton = statusItem.isVisible
+        // Frames skipped the button while hidden; catch it up so a paused
+        // animation (sleeping, reduced motion) doesn't show a stale icon.
+        if animator != nil, statusItem.isVisible, !wasVisible {
+            updateStatsDisplay()
+        }
     }
 
     private func observeApplicationActivity() {
@@ -267,9 +277,13 @@ final class StatusBarController: NSObject {
         updateMenuBarIconVisibility()
 
         animator = MenuBarAnimator(button: button)
+        animator?.updatesButton = statusItem.isVisible
         animator?.onImageUpdated = { [weak self] image in
             guard let self else { return }
-            if self.showStats, !self.buildMenuBarDisplayValues().isEmpty {
+            // Hidden status item (island-only setup): the composite is never
+            // seen, so skip rebuilding it every frame. `updateMenuBarIconVisibility`
+            // re-composites when the item comes back.
+            if self.statusItem.isVisible, self.showStats, !self.buildMenuBarDisplayValues().isEmpty {
                 self.updateStatsDisplay()
             }
             NotificationCenter.default.post(name: .menuBarIconFrameUpdated, object: image)
@@ -283,6 +297,7 @@ final class StatusBarController: NSObject {
         // dashboard + widget refresh. QueueActivityMonitor coalesces bursts.
         queueActivityMonitor.onSettledActivity = { [weak self] in
             guard let self else { return }
+            self.dynamicIslandController.refreshLocalUsage()
             let summaries = self.selectedMenuBarSummaries()
             Task { @MainActor [weak self] in
                 await self?.viewModel.refreshAfterQueueChange(menuBarSummaries: summaries)
@@ -296,7 +311,7 @@ final class StatusBarController: NSObject {
             guard let self else { return }
             let summaries = self.selectedMenuBarSummaries()
             Task { @MainActor [weak self] in
-                await self?.viewModel.refreshAfterAccountUpload(menuBarSummaries: summaries)
+                await self?.viewModel.refreshAfterQueueChange(menuBarSummaries: summaries)
             }
         }
         accountUploadMonitor.start()
@@ -540,6 +555,10 @@ final class StatusBarController: NSObject {
                 return genericLimitValue(id: id, metric: metric, configured: viewModel.usageLimits?.qoder?.configured, error: viewModel.usageLimits?.qoder?.error, window: viewModel.usageLimits?.qoder?.primaryWindow)
             case .qoderUltimate:
                 return genericLimitValue(id: id, metric: metric, configured: viewModel.usageLimits?.qoder?.configured, error: viewModel.usageLimits?.qoder?.error, window: viewModel.usageLimits?.qoder?.secondaryWindow)
+            case .devinDaily:
+                return genericLimitValue(id: id, metric: metric, configured: viewModel.usageLimits?.devin?.configured, error: viewModel.usageLimits?.devin?.error, window: viewModel.usageLimits?.devin?.primaryWindow)
+            case .devinWeekly:
+                return genericLimitValue(id: id, metric: metric, configured: viewModel.usageLimits?.devin?.configured, error: viewModel.usageLimits?.devin?.error, window: viewModel.usageLimits?.devin?.secondaryWindow)
             }
         }
     }
@@ -796,14 +815,10 @@ final class StatusBarController: NSObject {
             NSEvent.removeMonitor(popoverDismissMonitor)
             self.popoverDismissMonitor = nil
         }
-        // Detach the reused popover window from the anchor before hiding the
-        // anchor, or the next show inherits a stale child relationship.
-        if let popoverWindow = popover.contentViewController?.view.window,
-           popoverWindow.parent === popoverAnchorWindow {
-            popoverAnchorWindow?.removeChildWindow(popoverWindow)
-        }
+        // Drop the ephemeral anchor entirely so the next show cannot inherit
+        // a Space-sticky window from a prior `.regular` session (#866).
+        discardPopoverAnchorWindow()
         viewModel.setPopoverVisible(false)
-        popoverAnchorWindow?.orderOut(nil)
         updateStatsDisplay()
     }
 
@@ -834,7 +849,18 @@ final class StatusBarController: NSObject {
             return
         }
 
-        guard let anchorView = positionPopoverAnchorWindow(under: button) else { return }
+        // Prefer the status-item button as the positioning view on its own
+        // screen so the popover follows the revealed full-screen menu bar
+        // without a sticky app-owned anchor (#866). Cross-display clicks still
+        // get a *fresh* ephemeral anchor under the cursor (#481).
+        let positioning: (view: NSView, rect: NSRect)
+        if shouldPositionPopoverOnStatusItemButton(button) {
+            discardPopoverAnchorWindow()
+            positioning = (button, button.bounds)
+        } else {
+            guard let anchorView = positionPopoverAnchorWindow(under: button) else { return }
+            positioning = (anchorView, anchorView.bounds)
+        }
         // The window's Space assignment happens inside popover.show(). The
         // reused _NSPopoverWindow keeps the desktop it was first ordered in on,
         // and on macOS 26 the post-show insert below is applied too late — the
@@ -844,7 +870,7 @@ final class StatusBarController: NSObject {
         if let reusedWindow = popover.contentViewController?.view.window {
             reusedWindow.collectionBehavior.insert([.canJoinAllSpaces, .fullScreenAuxiliary])
         }
-        popover.show(relativeTo: anchorView.bounds, of: anchorView, preferredEdge: .minY)
+        popover.show(relativeTo: positioning.rect, of: positioning.view, preferredEdge: .minY)
         popoverShownAt = ProcessInfo.processInfo.systemUptime
         viewModel.setPopoverVisible(true)
 
@@ -879,35 +905,46 @@ final class StatusBarController: NSObject {
             // another display (#481), so defer activation until the popover has
             // anchored, gate it on no other window being able to steal key focus,
             // then realign the popover with its anchor if activation displaced it.
-            // Older systems use the classic material and stay non-activating.
-            if #available(macOS 26, *) {
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, self.popover.isShown else { return }
-                    // Check the popover window itself, not the anchor: the anchor
-                    // is .canJoinAllSpaces, so it reports admitted on every regular
-                    // Space even when the popover window stayed pinned to another
-                    // desktop (#506).
-                    let popoverAdmitted = self.popover.contentViewController?.view.window?.isOnActiveSpace ?? true
-                    if popoverAdmitted {
+            // Older systems use the classic material and stay non-activating
+            // unless the popover missed the active Space.
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.popover.isShown else { return }
+                // Check the popover window itself, not the anchor: the anchor
+                // is .canJoinAllSpaces, so it reports admitted on every regular
+                // Space even when the popover window stayed pinned to another
+                // desktop (#506).
+                let popoverAdmitted = self.popover.contentViewController?.view.window?.isOnActiveSpace ?? true
+                if popoverAdmitted {
+                    if #available(macOS 26, *) {
                         guard self.canActivateForPopoverGlass() else { return }
                         NSApp.activate(ignoringOtherApps: true)
                         DispatchQueue.main.async { [weak self] in
                             self?.realignPopoverWithAnchorIfDisplaced()
                         }
-                    } else {
-                        // The popover is shown but not admitted onto the active
-                        // Space — either that Space is another app's full-screen
-                        // Space (admits no window of an inactive app), or the
-                        // reused popover window stayed pinned to the desktop it
-                        // was first ordered in on (#506). Activation is the only
-                        // way in; then re-show it once at the same anchor.
-                        NSApp.activate(ignoringOtherApps: true)
-                        DispatchQueue.main.async { [weak self] in
-                            self?.reshowPopoverOnActiveSpace()
-                        }
+                    }
+                } else {
+                    // The popover is shown but not admitted onto the active
+                    // Space — either that Space is another app's full-screen
+                    // Space (admits no window of an inactive app), or the
+                    // reused popover window stayed pinned to the desktop it
+                    // was first ordered in on (#506). Activation is the only
+                    // way in; then re-show it once at the same anchor. This
+                    // runs on every macOS version: the child-window attach
+                    // alone does not get it onto a full-screen Space on
+                    // macOS 15 (#681).
+                    NSApp.activate(ignoringOtherApps: true)
+                    DispatchQueue.main.async { [weak self] in
+                        self?.reshowPopoverOnActiveSpace()
                     }
                 }
             }
+        }
+
+        // Edge guard: a panel opened under an icon near a screen edge can end
+        // up off-screen. Re-check once the window server has committed the
+        // show; a correctly placed popover is a no-op.
+        DispatchQueue.main.async { [weak self] in
+            self?.realignPopoverWithAnchorIfDisplaced()
         }
 
         popoverDismissMonitor = NSEvent.addGlobalMonitorForEvents(
@@ -955,7 +992,10 @@ final class StatusBarController: NSObject {
     // key-capable visible window already lives on the anchor's screen and Space —
     // otherwise keep Tahoe's subdued glass and the guaranteed correct placement.
     private func canActivateForPopoverGlass() -> Bool {
-        guard let anchorScreen = popoverAnchorWindow?.screen else { return false }
+        // Custom anchor when present; otherwise the status-item button window
+        // (direct-button positioning path for issue #866).
+        guard let anchorScreen = popoverAnchorWindow?.screen
+            ?? statusItem.button?.window?.screen else { return false }
         let popoverWindow = popover.contentViewController?.view.window
         for window in NSApp.windows {
             guard window.isVisible,
@@ -973,18 +1013,38 @@ final class StatusBarController: NSObject {
     // App-wide activation can still yank the reused _NSPopoverWindow onto another
     // display's Space (#481). The anchor window is canJoinAllSpaces and pinned in
     // screen coordinates under the clicked status item, so it is the ground truth:
-    // if the popover window strayed from it, move the popover window back.
+    // if the popover window strayed from it, move the popover window back. The
+    // restored position is screen-clamped — hard-centering under the anchor pushes
+    // the panel off-screen when the icon sits near a screen edge.
     private func realignPopoverWithAnchorIfDisplaced() {
         guard popover.isShown,
-              let popoverWindow = popover.contentViewController?.view.window,
-              let anchorWindow = popoverAnchorWindow else { return }
-        let anchor = anchorWindow.frame
+              let popoverWindow = popover.contentViewController?.view.window else { return }
+        // Prefer the ephemeral anchor; fall back to the status-item button
+        // window used by the direct-button positioning path (#866).
+        let anchorWindow = popoverAnchorWindow ?? statusItem.button?.window
+        guard let anchorWindow else { return }
+        guard let screen = anchorWindow.screen
+            ?? NSScreen.screens.first(where: { $0.frame.intersects(anchorWindow.frame) })
+            ?? NSScreen.main else { return }
+        let anchor = popoverAnchorWindow?.frame ?? {
+            guard let button = statusItem.button,
+                  let buttonWindow = button.window else { return anchorWindow.frame }
+            let rectInWindow = button.convert(button.bounds, to: nil)
+            return buttonWindow.convertToScreen(rectInWindow)
+        }()
         var frame = popoverWindow.frame
         let displaced = popoverWindow.screen !== anchorWindow.screen
-            || abs(frame.midX - anchor.midX) > frame.width / 2
-            || abs(frame.maxY - anchor.minY) > 24
+            || PopoverPlacementPolicy.isDisplaced(
+                popoverFrame: frame,
+                anchorFrame: anchor,
+                screenFrame: screen.frame
+            )
         guard displaced else { return }
-        frame.origin.x = anchor.midX - frame.width / 2
+        frame.origin.x = PopoverPlacementPolicy.originX(
+            bodyWidth: frame.width,
+            anchorMidX: anchor.midX,
+            screenFrame: screen.frame
+        )
         frame.origin.y = anchor.minY - frame.height
         popoverWindow.setFrame(frame, display: true)
     }
@@ -1035,11 +1095,41 @@ final class StatusBarController: NSObject {
             width: anchorSize.width,
             height: anchorSize.height
         )
-        let window = popoverAnchorWindow ?? makePopoverAnchorWindow()
+        // Never reuse an anchor window: one first ordered while the app was
+        // `.regular` stays pinned to that desktop Space after returning to
+        // `.accessory`, and then cannot join another app's full-screen Space
+        // for the rest of the process (#866).
+        discardPopoverAnchorWindow()
+        let window = makePopoverAnchorWindow()
         popoverAnchorWindow = window
         window.setFrame(anchorFrame, display: false)
         window.orderFrontRegardless()
         return window.contentView
+    }
+
+    /// True when the click landed on the status item's own screen — show the
+    /// popover relative to the button itself (issue #866).
+    private func shouldPositionPopoverOnStatusItemButton(_ button: NSStatusBarButton) -> Bool {
+        let buttonScreenID = button.window?.screen.map { ObjectIdentifier($0) }
+        let mouse = NSEvent.mouseLocation
+        let clickScreenID = NSScreen.screens
+            .first(where: { NSMouseInRect(mouse, $0.frame, false) })
+            .map { ObjectIdentifier($0) }
+        return PopoverPlacementPolicy.shouldPositionOnStatusItemButton(
+            buttonScreenID: buttonScreenID,
+            clickScreenID: clickScreenID
+        )
+    }
+
+    /// Detach any popover child, hide, and drop the sticky anchor reference.
+    private func discardPopoverAnchorWindow() {
+        guard let anchor = popoverAnchorWindow else { return }
+        if let popoverWindow = popover.contentViewController?.view.window,
+           popoverWindow.parent === anchor {
+            anchor.removeChildWindow(popoverWindow)
+        }
+        anchor.orderOut(nil)
+        popoverAnchorWindow = nil
     }
 
     // MARK: - Right-Click Menu
@@ -1066,7 +1156,6 @@ final class StatusBarController: NSObject {
 
     private func showMenu() {
         let menu = buildMenu()
-        trackedStatusMenu = menu
         statusItem.menu = menu
         statusItem.button?.performClick(nil)
         statusItem.menu = nil
@@ -1216,6 +1305,11 @@ final class StatusBarController: NSObject {
         loginItem.state = launchAtLoginManager.isEnabled ? .on : .off
         menu.addItem(loginItem)
 
+        let silentItem = NSMenuItem(title: Strings.menuSilentStart, action: #selector(toggleSilentStart), keyEquivalent: "")
+        silentItem.target = self
+        silentItem.state = UserDefaults.standard.bool(forKey: Self.launchSilentlyKey) ? .on : .off
+        menu.addItem(silentItem)
+
         let toastItem = NSMenuItem(title: Strings.toastOnResetLabel, action: #selector(toggleResetToast), keyEquivalent: "")
         toastItem.target = self
         toastItem.state = WeeklyLimitResetDetector.toastEnabled() ? .on : .off
@@ -1229,14 +1323,7 @@ final class StatusBarController: NSObject {
         menu.addItem(.separator())
 
         // ── Group 4: System & App Info ──
-        let updateTitle = UpdateChecker.shared.statusText ?? Strings.menuCheckForUpdates
-        let updateItem = NSMenuItem(title: updateTitle, action: #selector(checkForUpdates), keyEquivalent: "u")
-        updateItem.tag = Self.updateMenuItemTag
-        updateItem.target = self
-        updateItem.isEnabled = !UpdateChecker.shared.isBusy
-        menu.addItem(updateItem)
-
-        let version = UpdateChecker.shared.currentVersion()
+        let version = Constants.appVersion
         let aboutItem = NSMenuItem(title: "TokenTracker v\(version)", action: #selector(openAbout), keyEquivalent: "")
         aboutItem.target = self
         menu.addItem(aboutItem)
@@ -1245,7 +1332,6 @@ final class StatusBarController: NSObject {
         starItem.target = self
         menu.addItem(starItem)
 
-        menu.delegate = self
 
         menu.addItem(.separator())
 
@@ -1318,10 +1404,6 @@ final class StatusBarController: NSObject {
 
     @objc private func openDashboardSettings() {
         DashboardWindowController.shared.showSettings()
-    }
-
-    @objc private func checkForUpdates() {
-        UpdateChecker.shared.check(silent: false)
     }
 
     @objc private func openGitHub() {
@@ -1405,6 +1487,15 @@ final class StatusBarController: NSObject {
         launchAtLoginManager.toggle()
     }
 
+    @objc private func toggleSilentStart() {
+        // The menu is rebuilt from scratch on every open (buildMenu), so the
+        // checkmark reflects this on next open; no in-place refresh (spec §6.1).
+        // pushSettings() echoes the new value to an open dashboard panel, which
+        // renders the same toggle (spec §5.3); it no-ops with no webview alive.
+        Self.setSilentStart(!UserDefaults.standard.bool(forKey: Self.launchSilentlyKey))
+        NativeBridge.shared.pushSettings()
+    }
+
     @objc private func toggleDesktopPet() {
         desktopPetController.toggle()
     }
@@ -1427,43 +1518,4 @@ final class StatusBarController: NSObject {
         return "\(Strings.todayTitle): \(formatted) \(Strings.tokensUnit) · \(cost)"
     }
 
-    private func applyUpdateMenuItemState(in menu: NSMenu) {
-        guard let item = menu.item(withTag: Self.updateMenuItemTag) else { return }
-        let title = UpdateChecker.shared.statusText ?? Strings.menuCheckForUpdates
-        if item.title != title {
-            item.title = title
-        }
-        let enabled = !UpdateChecker.shared.isBusy
-        if item.isEnabled != enabled {
-            item.isEnabled = enabled
-        }
-    }
-}
-
-// MARK: - NSMenuDelegate (live update row while menu is open)
-
-@MainActor
-extension StatusBarController: NSMenuDelegate {
-    func menuWillOpen(_ menu: NSMenu) {
-        trackedStatusMenu = menu
-        updateMenuStatusObserver = NotificationCenter.default.addObserver(
-            forName: .updateCheckerStatusDidChange,
-            object: UpdateChecker.shared,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, let menu = self.trackedStatusMenu else { return }
-                self.applyUpdateMenuItemState(in: menu)
-            }
-        }
-        applyUpdateMenuItemState(in: menu)
-    }
-
-    func menuDidClose(_ menu: NSMenu) {
-        trackedStatusMenu = nil
-        if let observer = updateMenuStatusObserver {
-            NotificationCenter.default.removeObserver(observer)
-            updateMenuStatusObserver = nil
-        }
-    }
 }

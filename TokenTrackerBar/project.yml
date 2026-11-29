@@ -38,20 +38,25 @@ targets:
         PRODUCT_NAME: TokenTracker
         INFOPLIST_VALUES: |
           LSUIElement = YES
-        MARKETING_VERSION: "0.96.2"
+        MARKETING_VERSION: "1.5.35"
         CURRENT_PROJECT_VERSION: "1"
         SWIFT_EMIT_LOC_STRINGS: "YES"
         CODE_SIGN_STYLE: Automatic
         ENABLE_APP_SANDBOX: NO
         COPY_PHASE_STRIP: NO
         STRIP_INSTALLED_PRODUCT: NO
+      configs:
+        Debug:
+          PRODUCT_BUNDLE_IDENTIFIER: com.tokentracker.bar.dev
+          PRODUCT_NAME: TokenTracker Dev
     info:
       path: TokenTrackerBar/Info.plist
       properties:
         LSUIElement: true
-        CFBundleDisplayName: TokenTracker
-        # Keep in sync with CFBundleDisplayName: the app menu title uses CFBundleName.
-        CFBundleName: TokenTracker
+        CFBundleDisplayName: $(PRODUCT_NAME)
+        # App menu title uses CFBundleName; both follow PRODUCT_NAME so the Debug
+        # config becomes the distinguishable "TokenTracker Dev" variant.
+        CFBundleName: $(PRODUCT_NAME)
         CFBundleIconFile: AppIcon
         CFBundleIconName: AppIcon
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
@@ -89,7 +94,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.tokentracker.bar.widget
         PRODUCT_NAME: TokenTrackerWidget
-        MARKETING_VERSION: "0.96.2"
+        MARKETING_VERSION: "1.5.35"
         CURRENT_PROJECT_VERSION: "1"
         MACOSX_DEPLOYMENT_TARGET: "14.0"
         SWIFT_EMIT_LOC_STRINGS: "YES"
@@ -100,6 +105,9 @@ targets:
           - "$(inherited)"
           - "@executable_path/../Frameworks"
           - "@executable_path/../../../../Frameworks"
+      configs:
+        Debug:
+          PRODUCT_BUNDLE_IDENTIFIER: com.tokentracker.bar.dev.widget
     info:
       path: TokenTrackerWidget/Info.plist
       properties:
@@ -123,21 +131,26 @@ targets:
       - path: TokenTrackerBar/Models/MenuBarDisplayPreferences.swift
       - path: TokenTrackerBar/Models/DynamicIslandLayoutPolicy.swift
       - path: TokenTrackerBar/Models/DynamicIslandCompactPolicy.swift
+      - path: TokenTrackerBar/Models/PopoverPlacementPolicy.swift
       - path: TokenTrackerBar/Models/MenuBarIconStyle.swift
       - path: TokenTrackerBar/Models/UsageLimits.swift
       - path: TokenTrackerBar/Models/LimitPace.swift
       - path: TokenTrackerBar/Models/WeeklyLimitResetDetector.swift
+      # The Limits panel renders hand-entered subscription bars from
+      # SubscriptionCycle; compile it so that calendar math is unit-tested
+      # natively instead of only by the dashboard's JS twin.
+      - path: TokenTrackerBar/Models/Subscription.swift
       - path: TokenTrackerBar/Models/BackgroundRefreshPolicy.swift
       - path: TokenTrackerBar/Models/SyncRequestPolicy.swift
       - path: TokenTrackerBar/Models/UsagePublicationPolicy.swift
       - path: TokenTrackerBar/Models/DashboardPresentationPolicy.swift
-      - path: TokenTrackerBar/Services/ResumableDownloader.swift
+      - path: TokenTrackerBar/Models/LoginLaunchPresentationPolicy.swift
       - path: TokenTrackerBar/Services/LocalAPIConfiguration.swift
       - path: TokenTrackerBar/Services/QueueActivityMonitor.swift
       - path: TokenTrackerBar/Models/CompanionAnimationPolicy.swift
       - path: TokenTrackerBar/Models/ServerHealthCheckPolicy.swift
       - path: TokenTrackerBar/Utilities/DateHelpers.swift
-      - path: TokenTrackerBar/Models/AutoUpdatePolicy.swift
+      - path: TokenTrackerBar/Utilities/TokenFormatter.swift
       # WeeklyLimitResetDetector's window labels come from Strings, which
       # resolves the locale via Shared/NativeLocalization (Shared is
       # Foundation-only by design, so pulling the whole dir stays cheap).

@@ -1,10 +1,12 @@
 import React, { useEffect, useId, useMemo, useState } from "react";
 import { Card } from "../../components";
+import { ScrollableTable } from "../../../components/ScrollableTable.jsx";
 import { copy } from "../../../lib/copy";
 import { getContextHealth, getSessionInsights } from "../../../lib/api";
 import { useSessionEfficiencyPref } from "../../../hooks/use-session-efficiency-pref.js";
 import { useTokenFormat } from "../../../hooks/useTokenFormat.js";
 import { TOKEN_FORMAT_MODES } from "../../../lib/token-format.js";
+import { useLatestRequestGuard } from "../../../hooks/use-latest-request-guard";
 
 const PLACEHOLDER_MODELS = new Set(["unknown", "synthetic", "openai"]);
 
@@ -47,27 +49,29 @@ function SessionCardHeader() {
 }
 
 export function SessionInsightsCard({ from, to }) {
-  const [state, setState] = useState({ loading: true, sessions: null, context: null });
+  const requestKey = JSON.stringify([from, to]);
+  const [result, setState] = useState({ requestKey: null, loading: true, sessions: null, context: null });
+  const state = result.requestKey === requestKey ? result : { loading: true, sessions: null, context: null };
   const methodologyId = useId();
   const { enabled } = useSessionEfficiencyPref();
+  const beginRequest = useLatestRequestGuard([enabled, from, to]);
   const { formatTokens } = useTokenFormat();
   const formatCompactTokens = (value) => formatTokens(value, { mode: TOKEN_FORMAT_MODES.COMPACT });
   useEffect(() => {
+    const isCurrent = beginRequest();
     if (!enabled) {
-      setState({ loading: false, sessions: null, context: null });
+      setState({ requestKey, loading: false, sessions: null, context: null });
       return undefined;
     }
-    let cancelled = false;
-    setState((previous) => ({ ...previous, loading: true }));
+    setState({ requestKey, loading: true, sessions: null, context: null });
     Promise.all([getSessionInsights({ from, to }), getContextHealth()])
       .then(([sessions, context]) => {
-        if (!cancelled) setState({ loading: false, sessions, context });
+        if (isCurrent()) setState({ requestKey, loading: false, sessions, context });
       })
       .catch(() => {
-        if (!cancelled) setState({ loading: false, sessions: null, context: null });
+        if (isCurrent()) setState({ requestKey, loading: false, sessions: null, context: null });
       });
-    return () => { cancelled = true; };
-  }, [enabled, from, to]);
+  }, [enabled, from, to, requestKey, beginRequest]);
 
   const models = useMemo(
     () => (state.sessions?.by_model || []).filter(isDisplayModel).slice(0, 5),
@@ -145,33 +149,33 @@ export function SessionInsightsCard({ from, to }) {
       </div>
 
       {Boolean(models.length) && (
-        <div className="overflow-x-auto oai-scrollbar">
-          <table className="w-full min-w-[440px] text-xs">
+        <ScrollableTable wrapperClassName="w-full" label={copy("sessions.card.scroll")}>
+          <table className="w-full text-xs">
             <thead className="text-[10px] uppercase tracking-wide text-oai-gray-400">
               <tr>
-                <th className="pb-1.5 text-left font-medium">{copy("sessions.card.model")}</th>
-                <th className="pb-1.5 text-right font-medium">{copy("sessions.card.edit_sessions")}</th>
-                <th className="pb-1.5 text-right font-medium">{copy("sessions.card.first_pass")}</th>
-                <th className="pb-1.5 text-right font-medium">{copy("sessions.card.tokens_edit")}</th>
+                <th className="pb-1.5 text-left font-medium whitespace-nowrap">{copy("sessions.card.model")}</th>
+                <th className="pb-1.5 text-right font-medium whitespace-nowrap">{copy("sessions.card.edit_sessions")}</th>
+                <th className="pb-1.5 text-right font-medium whitespace-nowrap">{copy("sessions.card.first_pass")}</th>
+                <th className="pb-1.5 text-right font-medium whitespace-nowrap">{copy("sessions.card.tokens_edit")}</th>
               </tr>
             </thead>
             <tbody>
               {models.map((row) => (
                 <tr key={row.model} className="border-t border-oai-gray-100 dark:border-oai-gray-800/60">
                   <td className="py-2 pr-2 font-mono text-[11px] truncate max-w-[150px]" title={row.model}>{row.model}</td>
-                  <td className="py-2 pl-2 text-right tabular-nums">
+                  <td className="py-2 pl-2 text-right tabular-nums whitespace-nowrap">
                     {copy("sessions.card.edit_session_value", {
                       edits: count(row.edit_sessions ?? row.productive_sessions ?? 0),
                       sessions: count(row.sessions),
                     })}
                   </td>
-                  <td className="py-2 pl-2 text-right tabular-nums">{pct(row.first_pass_rate ?? row.one_shot_rate)}</td>
-                  <td className="py-2 text-right tabular-nums">{formatCompactTokens(row.tokens_per_edit)}</td>
+                  <td className="py-2 pl-2 text-right tabular-nums whitespace-nowrap">{pct(row.first_pass_rate ?? row.one_shot_rate)}</td>
+                  <td className="py-2 text-right tabular-nums whitespace-nowrap">{formatCompactTokens(row.tokens_per_edit)}</td>
                 </tr>
               ))}
             </tbody>
           </table>
-        </div>
+        </ScrollableTable>
       )}
 
       {state.context ? (

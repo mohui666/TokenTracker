@@ -1,3 +1,4 @@
+const { claudeUserIdentity, collectClaudeForkAliases } = require("./claude-user-identity");
 // Claude Code "Context Breakdown" categorizer.
 //
 // Reads ~/.claude/projects/**/*.jsonl and splits each assistant message's
@@ -27,7 +28,7 @@ const {
   buildExecStatsEntry,
   allocateByLargestRemainder,
 } = require("./categorizer-utils");
-const { claudeMessageDedupKey } = require("./rollout");
+const { claudeMessageDedupKeys, claudeMessageAlreadySeen, rememberClaudeMessage } = require("./rollout");
 
 const CATEGORY_KEYS = [
   "system_prefix",
@@ -518,8 +519,8 @@ async function categorizeSessionFile(filePath, { fromIso, toIso, seenHashes }, b
     if (fromIso && ts < fromIso) continue;
     if (toIso && ts > toIso) continue;
 
-    const hash = claudeMessageDedupKey(obj);
-    if (hash && seenHashes.has(hash)) continue;
+    const keys = claudeMessageDedupKeys(obj);
+    if (claudeMessageAlreadySeen(seenHashes, keys)) continue;
 
     // Defer the hash-add until we've confirmed this entry carries non-zero
     // usage. Mirrors the same fix in rollout.js parseClaudeFile. Without it,
@@ -531,7 +532,7 @@ async function categorizeSessionFile(filePath, { fromIso, toIso, seenHashes }, b
     const usage = obj?.message?.usage;
     if (!hasNonZeroClaudeUsage(usage)) continue;
 
-    if (hash) seenHashes.add(hash);
+    rememberClaudeMessage(seenHashes, keys);
 
     classifyOneMessage(obj, sessionState, breakdown, toolLedger, skillLedger, execLedger);
     counted += 1;
@@ -1210,6 +1211,7 @@ async function computeClaudeGroundTruthBuckets({ rootDir = null, rootDirs = null
   const buckets = new Map(); // `${model}|${hourStart}` → totals
   const seenHashes = new Set();
   const userMessageBuckets = new Map(); // for conversation_count tracking
+  const forkAliases = await collectClaudeForkAliases(files);
 
   for (const fp of files) {
     let stream;
@@ -1241,13 +1243,7 @@ async function computeClaudeGroundTruthBuckets({ rootDir = null, rootDirs = null
             typeof content === "string" ||
             (Array.isArray(content) && content.some((b) => b?.type === "text"));
           if (hasText) {
-            // Dedup by line uuid (mirrors parseClaudeFile): with multiple
-            // roots the same session file exists under both the native and
-            // the \\wsl$ path, and without this every user message — and so
-            // conversation_count — would double. Usage rows are already
-            // guarded by claudeMessageDedupKey below.
-            const userKey =
-              typeof userObj?.uuid === "string" && userObj.uuid ? `u:${userObj.uuid}` : null;
+            const userKey = claudeUserIdentity(userObj, forkAliases);
             if (!userKey || !seenHashes.has(userKey)) {
               if (userKey) seenHashes.add(userKey);
               const ts = typeof userObj?.timestamp === "string" ? userObj.timestamp : null;
@@ -1272,11 +1268,9 @@ async function computeClaudeGroundTruthBuckets({ rootDir = null, rootDirs = null
       const totals = readClaudeUsageTotals(usage);
       if (!totals || !hasNonZeroClaudeUsage(usage)) continue;
 
-      const hash = claudeMessageDedupKey(obj);
-      if (hash) {
-        if (seenHashes.has(hash)) continue;
-        seenHashes.add(hash);
-      }
+      const keys = claudeMessageDedupKeys(obj);
+      if (claudeMessageAlreadySeen(seenHashes, keys)) continue;
+      rememberClaudeMessage(seenHashes, keys);
 
       const model = (obj?.message?.model || obj?.model || "unknown").trim() || "unknown";
       const ts = typeof obj?.timestamp === "string" ? obj.timestamp : null;
@@ -1328,6 +1322,7 @@ async function computeClaudeGroundTruthBuckets({ rootDir = null, rootDirs = null
   return {
     rows: out,
     seenHashes: Array.from(seenHashes),
+    forkAliases,
     fileList: files,
   };
 }

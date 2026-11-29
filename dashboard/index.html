@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Token Tracker — AI Token Usage & Cost Tracker for Coding CLIs</title>
-    <meta name="description" content="Free, open-source, local-first tracker that monitors AI token usage and cost across 29 AI coding tools including Claude Code, Codex, Cursor, and Gemini. One-command install, privacy-first." />
+    <meta name="description" content="Free, open-source, local-first tracker that monitors AI token usage and cost across 48 AI coding tools including Claude Code, Codex, Cursor, and Gemini. One-command install, privacy-first." />
     <link rel="icon" href="/icon.svg" type="image/svg+xml" />
     <link rel="icon" href="/favicon.ico" sizes="any" />
     <link rel="icon" href="/favicon-32.png" sizes="32x32" type="image/png" />
@@ -93,10 +93,7 @@
             "@type": "Organization",
             "name": "Token Tracker",
             "url": "https://github.com/mohui666/TokenTracker",
-            "sameAs": [
-              "https://github.com/mohui666/TokenTracker",
-              "https://www.npmjs.com/package/tokentracker-cli"
-            ]
+            "sameAs": ["https://github.com/mohui666/TokenTracker"]
           },
           {
             "@type": "SoftwareApplication",
@@ -104,14 +101,14 @@
             "applicationCategory": "DeveloperApplication",
             "operatingSystem": "macOS, Linux, Windows",
             "url": "https://github.com/mohui666/TokenTracker",
-            "downloadUrl": "https://www.npmjs.com/package/tokentracker-cli",
-            "installUrl": "https://www.npmjs.com/package/tokentracker-cli",
+            "downloadUrl": "https://github.com/mohui666/TokenTracker/releases",
+            "installUrl": "https://github.com/mohui666/TokenTracker#quick-start",
             "offers": {
               "@type": "Offer",
               "price": "0",
               "priceCurrency": "USD"
             },
-            "description": "Local-first AI coding usage tracker for 37 tools, with a desktop pet, four widgets, achievements, native macOS and Windows apps, accurate cross-provider deduplication, and no prompt collection."
+            "description": "Local-first AI coding usage tracker for 48 tools, with a desktop pet, four widgets, achievements, native macOS and Windows apps, accurate cross-provider deduplication, and no prompt collection."
           },
           {
             "@type": "ItemList",
@@ -153,7 +150,18 @@
               { "@type": "ListItem", "position": 34, "name": "TRAE Work CN" },
               { "@type": "ListItem", "position": 35, "name": "AStudio" },
               { "@type": "ListItem", "position": 36, "name": "LM Studio" },
-              { "@type": "ListItem", "position": 37, "name": "Unsloth Studio" }
+              { "@type": "ListItem", "position": 37, "name": "Unsloth Studio" },
+              { "@type": "ListItem", "position": 38, "name": "Devin CLI" },
+              { "@type": "ListItem", "position": 39, "name": "OmO" },
+              { "@type": "ListItem", "position": 40, "name": "Cline" },
+              { "@type": "ListItem", "position": 41, "name": "MiniMax Code" },
+              { "@type": "ListItem", "position": 42, "name": "Command Code" },
+              { "@type": "ListItem", "position": 43, "name": "TRAE" },
+              { "@type": "ListItem", "position": 44, "name": "WorkBuddy AI" },
+              { "@type": "ListItem", "position": 45, "name": "DuMate" },
+              { "@type": "ListItem", "position": 46, "name": "Muse Code" },
+              { "@type": "ListItem", "position": 47, "name": "OpenSquilla" },
+              { "@type": "ListItem", "position": 48, "name": "DeepAI Code" }
             ]
           },
           {
@@ -164,7 +172,7 @@
                 "name": "How do I install Token Tracker?",
                 "acceptedAnswer": {
                   "@type": "Answer",
-                  "text": "Run npx tokentracker-cli in your terminal. The CLI auto-detects installed AI coding tools, installs hooks, and starts a local dashboard at http://localhost:7680."
+                  "text": "Run node bin/tracker.js in your terminal. The CLI auto-detects installed AI coding tools, installs hooks, and starts a local dashboard at http://localhost:7680."
                 }
               },
               {
@@ -172,7 +180,7 @@
                 "name": "Which AI coding CLIs does Token Tracker support?",
                 "acceptedAnswer": {
                   "@type": "Answer",
-                  "text": "Token Tracker supports 37 AI coding tools, including Claude Code, Codex CLI, AStudio, Cursor, Gemini CLI, Antigravity, Kiro, OpenCode, OpenClaw, Every Code, Hermes Agent, GitHub Copilot, Kimi Code, CodeBuddy, WorkBuddy, Grok Build, oh-my-pi, pi, Dots, Prime Agent, Craft Agents, Reasonix, Kilo CLI, Kilo Code, Roo Code, Zed Agent, Goose, Droid, Mimo Code, ZCode, Qoder, AnythingLLM Desktop, Claude Science, DeepSeek Harness, TRAE Work CN, LM Studio, and Unsloth Studio."
+                  "text": "Token Tracker supports 48 AI coding tools, including Claude Code, Codex CLI, AStudio, Cursor, Gemini CLI, Antigravity, Kiro, OpenCode, OpenSquilla, OpenClaw, Every Code, Hermes Agent, GitHub Copilot, Kimi Code, CodeBuddy, WorkBuddy, WorkBuddy AI, Grok Build, oh-my-pi, OmO, pi, Dots, Prime Agent, Craft Agents, Reasonix, Muse Code, Kilo CLI, Kilo Code, Roo Code, Zed Agent, Goose, Droid, Mimo Code, DuMate, ZCode, Qoder, AnythingLLM Desktop, Claude Science, DeepSeek Harness, TRAE Work CN, LM Studio, Unsloth Studio, Devin CLI, Cline, MiniMax Code, Command Code, DeepAI Code, and TRAE."
                 }
               },
               {
@@ -180,7 +188,7 @@
                 "name": "Is Token Tracker free and open source?",
                 "acceptedAnswer": {
                   "@type": "Answer",
-                  "text": "Yes. Token Tracker is free and open source on GitHub at https://github.com/mohui666/TokenTracker and published on npm as tokentracker-cli. The macOS menu bar app is available as a DMG from GitHub Releases."
+                  "text": "Yes. Token Tracker is free and open source on GitHub at https://github.com/mohui666/TokenTracker and available as source or desktop builds. The macOS menu bar app is available as a DMG from GitHub Releases."
                 }
               },
               {
@@ -204,7 +212,7 @@
                 "name": "How do I monitor AI token usage and cost across tools?",
                 "acceptedAnswer": {
                   "@type": "Answer",
-                  "text": "Install Token Tracker with npx tokentracker-cli. It is an AI token usage and cost tracker that monitors token consumption and spend across all 37 supported tools in one dashboard, with per-model pricing across 2,200+ models so you can see cost by model, project, and time window without manual tracking."
+                  "text": "Install Token Tracker with node bin/tracker.js. It is an AI token usage and cost tracker that monitors token consumption and spend across all 48 supported tools in one dashboard, with per-model pricing across 2,200+ models so you can see cost by model, project, and time window without manual tracking."
                 }
               },
               {
@@ -212,7 +220,7 @@
                 "name": "Does Token Tracker work offline?",
                 "acceptedAnswer": {
                   "@type": "Answer",
-                  "text": "Yes. Token Tracker is fully local. All parsing, aggregation, and dashboard rendering happen on your machine, and your data never leaves it."
+                  "text": "Yes. Usage parsing, aggregation, and the dashboard work offline. Refreshing model prices and provider quotas uses the network."
                 }
               }
             ]
@@ -226,14 +234,14 @@
       <h1>Token Tracker: monitor AI token usage and cost with a local dashboard and desktop companion</h1>
       <p>
         Token Tracker is a free, open-source, local-first dashboard that automatically tracks and monitors token usage
-        and cost across 37 AI coding tools — including Claude Code, OpenAI Codex, AStudio, Cursor, Gemini CLI, LM Studio, and Unsloth Studio. A desktop pet
+        and cost across 48 AI coding tools — including Claude Code, OpenAI Codex, AStudio, Cursor, Gemini CLI, LM Studio, and Unsloth Studio. A desktop pet
         reacts to real token activity, four desktop widgets
         keep usage visible, and achievements turn coding history into progress. Native macOS and Windows apps
         sit on top of accurate cross-provider deduplication. Token counts only — never prompts or conversations.
       </p>
 
       <h2>Install in one command</h2>
-      <p><code>npx tokentracker-cli</code></p>
+      <p><code>node bin/tracker.js</code></p>
       <p>
         On first run, the CLI auto-detects installed AI coding tools, installs the appropriate hooks
         (SessionEnd hooks, TOML notify arrays, plugins, or passive log readers depending on the tool), and
@@ -243,7 +251,7 @@
 
       <h2>What you get after installing</h2>
       <p>
-        Token Tracker runs entirely on your machine. After <code>npx tokentracker-cli</code>, a local
+        Token Tracker runs entirely on your machine. After <code>node bin/tracker.js</code>, a local
         dashboard at <code>http://localhost:7680</code> exposes the following views — none of them require an
         account, and your data never leaves your device.
       </p>
@@ -251,32 +259,32 @@
         <li><strong>Desktop pet</strong> — a pixel companion that reacts to real token burn, streaks, and rest.</li>
         <li><strong>Four desktop widgets</strong> — usage, activity heatmap, top models, and limits at a glance.</li>
         <li><strong>Achievements</strong> — unlock milestones from your local coding activity.</li>
-        <li><strong>Unified usage dashboard</strong> — input, output, cached, and cache-creation tokens across 37 AI coding tools.</li>
+        <li><strong>Unified usage dashboard</strong> — input, output, cached, and cache-creation tokens across 48 AI coding tools.</li>
         <li><strong>Cost analysis</strong> — per-model pricing across 2,200+ models with an offline snapshot.</li>
         <li><strong>Usage limits view</strong> — __TOKENTRACKER_DISCOVERY_LIMITS_SUMMARY__</li>
-        <li><strong>Service Status page</strong> — live operational and incident status from eight official provider status pages.</li>
         <li><strong>Project attribution</strong> — see which repository or workspace consumed which tokens.</li>
         <li><strong>Activity heatmap & trend charts</strong> — GitHub-style contribution calendar plus day / week / month / total / custom-range charts.</li>
-        <li><strong>Skills browser</strong> — discover and install agent skills from the open ecosystem.</li>
+        <li><strong>Skills manager</strong> — inspect locally installed agent skills and import skill files.</li>
         <li><strong>Native desktop apps</strong> — a macOS menu bar app and Windows system tray app.</li>
       </ul>
-      <p><em>Privacy by design</em>: token counts only, never prompts or conversation content. Fully local — nothing leaves your machine.</p>
+      <p><em>Privacy by design</em>: token counts only, never prompts or conversation content. Usage stays local. Model prices and provider quotas can refresh online.</p>
 
-      <h2>Supported AI coding tools (37)</h2>
+      <h2>Supported AI coding tools (48)</h2>
       <p>
         Use Token Tracker as a Claude Code token tracker, Codex token tracker, Cursor token tracker,
         Gemini token tracker, OpenCode token tracker, GitHub Copilot token tracker, or DeepSeek Harness token tracker — one dashboard
-        covers all 37 tools below.
+        covers all 48 tools below.
       </p>
       <ul>
         <li><strong>Claude Code</strong> — Anthropic's official coding agent CLI; integrated via SessionEnd hook.</li>
         <li><strong>Codex CLI</strong> — OpenAI Codex command-line agent; integrated via TOML notify array in <code>~/.codex/config.toml</code>.</li>
         <li><strong>AStudio</strong> — Codex-based coding agent; integrated via TOML notify array in <code>~/.acode/config.toml</code> and passive live/archived rollout scans.</li>
-        <li><strong>Cursor</strong> — editor usage from local state and provider data.</li>
+        <li><strong>Cursor</strong> — editor usage from local state.</li>
         <li><strong>Gemini CLI</strong> — Google Gemini coding CLI; SessionEnd hook integration.</li>
         <li><strong>Antigravity</strong> — passive transcript reader.</li>
         <li><strong>Kiro</strong> — SQLite and JSONL readers.</li>
         <li><strong>OpenCode</strong> — open-source coding agent; plugin + SQLite audit.</li>
+        <li><strong>OpenSquilla</strong> — passive SQLite usage reader for finalized model rows; never reads transcript content.</li>
         <li><strong>OpenClaw</strong> — session plugin integration.</li>
         <li><strong>Every Code</strong> — Codex-compatible TOML notify hook.</li>
         <li><strong>Hermes Agent</strong> — SQLite sessions table at <code>~/.hermes/state.db</code>.</li>
@@ -284,28 +292,38 @@
         <li><strong>Kimi Code</strong> — passive <code>wire.jsonl</code> reader.</li>
         <li><strong>CodeBuddy (Tencent)</strong> — Claude-Code fork; SessionEnd hook in <code>~/.codebuddy/settings.json</code>.</li>
         <li><strong>WorkBuddy (Tencent)</strong> — SessionEnd hook and passive session reader.</li>
+        <li><strong>WorkBuddy AI</strong> — International WorkBuddy build with separate session tracking.</li>
         <li><strong>Grok Build</strong> — hook and passive cumulative usage reader.</li>
         <li><strong>oh-my-pi</strong> — passive JSONL session reader.</li>
+        <li><strong>OmO</strong> — passive JSONL session reader, including nested subagent transcripts.</li>
         <li><strong>pi</strong> — passive JSONL session reader.</li>
         <li><strong>Dots</strong> — routed through pi's provider split; no separate hook.</li>
         <li><strong>Prime Agent</strong> — metadata-only passive usage reader.</li>
         <li><strong>Craft Agents</strong> — passive session reader.</li>
         <li><strong>Reasonix</strong> — passive telemetry reader.</li>
+        <li><strong>Muse Code</strong> — passive session reader.</li>
         <li><strong>Kilo CLI</strong> — passive SQLite reader.</li>
         <li><strong>Kilo Code</strong> — passive editor task reader.</li>
         <li><strong>Roo Code</strong> — passive editor task reader.</li>
         <li><strong>Zed Agent</strong> — passive SQLite reader.</li>
         <li><strong>Goose</strong> — passive SQLite reader.</li>
         <li><strong>Droid (Factory)</strong> — passive cumulative session reader.</li>
+        <li><strong>DuMate</strong> — passive OpenCode SQLite reader with an independent source and reinstall-copy deduplication.</li>
         <li><strong>Mimo Code</strong> — passive SQLite reader that excludes mirrored Claude history.</li>
         <li><strong>ZCode</strong> — passive SQLite reader for Z.ai-native turns.</li>
         <li><strong>Qoder</strong> — passive SQLite reader with exact prompt, cached-input, and completion token counters.</li>
         <li><strong>AnythingLLM Desktop</strong> — passive per-message token metrics reader.</li>
         <li><strong>Claude Science</strong> — passive reader for the <code>frames</code> table of <code>operon-cli.db</code>.</li>
         <li><strong>DeepSeek Harness</strong> — passive session reader (<code>~/.dsh/sessions/**/session.jsonl[.zstd]</code>).</li>
-        <li><strong>TRAE Work CN</strong> — macOS signed-in app session-token reader; its internal API may change.</li>
+        <li><strong>TRAE Work CN</strong> — passive reader for local TRAE CN token usage.</li>
         <li><strong>LM Studio</strong> — passive local developer-server usage reader with mirrored-response deduplication.</li>
         <li><strong>Unsloth Studio</strong> — passive scalar-only SQLite usage reader for local and paid-provider chat routes.</li>
+        <li><strong>Devin CLI</strong> — passive per-request SQLite usage reader deduplicated by request_id.</li>
+        <li><strong>Cline</strong> — CLI v3 / desktop app; passive <code>~/.cline/data/sessions</code> transcript reader.</li>
+        <li><strong>MiniMax Code</strong> — passive JSONL session reader for the MiniMax desktop coding agent, deduplicated by message_id.</li>
+        <li><strong>Command Code</strong> — passive session reader for the <code>cmd</code> CLI (<code>~/.commandcode/projects/**/*.jsonl</code>), counting tokens and estimating cost with the shared model price table.</li>
+        <li><strong>DeepAI Code</strong> — passive session reader for the pi-format sessions DeepAI Code embeds (<code>~/.deepai-code/userdata/deepai/pi/*/sessions/**/*.jsonl</code>), ignoring the always-zero plan cost in favor of shared model pricing.</li>
+        <li><strong>TRAE</strong> — passive reader for local international TRAE IDE token usage; tracked separately from TRAE Work CN.</li>
       </ul>
 
       <h2>Who should use Token Tracker</h2>
@@ -332,13 +350,13 @@
 
       <h2>Frequently asked questions</h2>
       <h3>How do I install Token Tracker?</h3>
-      <p>Run <code>npx tokentracker-cli</code>. The CLI auto-detects your AI coding tools, installs hooks, and opens the dashboard.</p>
+      <p>Run <code>node bin/tracker.js</code>. The CLI auto-detects your AI coding tools, installs hooks, and opens the dashboard.</p>
 
       <h3>Which AI coding tools does Token Tracker support?</h3>
-      <p>Token Tracker supports 37 tools: Claude Code, Codex CLI, AStudio, Cursor, Gemini CLI, Antigravity, Kiro, OpenCode, OpenClaw, Every Code, Hermes Agent, GitHub Copilot, Kimi Code, CodeBuddy, WorkBuddy, Grok Build, oh-my-pi, pi, Dots, Prime Agent, Craft Agents, Reasonix, Kilo CLI, Kilo Code, Roo Code, Zed Agent, Goose, Droid, Mimo Code, ZCode, Qoder, AnythingLLM Desktop, Claude Science, DeepSeek Harness, TRAE Work CN, LM Studio, and Unsloth Studio.</p>
+      <p>Token Tracker supports 48 tools: Claude Code, Codex CLI, AStudio, Cursor, Gemini CLI, Antigravity, Kiro, OpenCode, OpenSquilla, OpenClaw, Every Code, Hermes Agent, GitHub Copilot, Kimi Code, CodeBuddy, WorkBuddy, WorkBuddy AI, Grok Build, oh-my-pi, OmO, pi, Dots, Prime Agent, Craft Agents, Reasonix, Muse Code, Kilo CLI, Kilo Code, Roo Code, Zed Agent, Goose, Droid, Mimo Code, DuMate, ZCode, Qoder, AnythingLLM Desktop, Claude Science, DeepSeek Harness, TRAE Work CN, LM Studio, Unsloth Studio, Devin CLI, Cline, MiniMax Code, Command Code, DeepAI Code, and TRAE.</p>
 
       <h3>Is Token Tracker free and open source?</h3>
-      <p>Yes. Source on GitHub at <a href="https://github.com/mohui666/TokenTracker">github.com/mohui666/TokenTracker</a>; npm package <code>tokentracker-cli</code>.</p>
+      <p>Yes. Source on GitHub at <a href="https://github.com/mohui666/TokenTracker">github.com/mohui666/TokenTracker</a>.</p>
 
       <h3>Does Token Tracker collect my prompts or conversations?</h3>
       <p>No. Only token counts, model names, timestamps, and project attribution are recorded. Prompts and completions are never read or uploaded.</p>
@@ -347,19 +365,19 @@
       <p>__TOKENTRACKER_DISCOVERY_FAQ_USAGE__</p>
 
       <h3>How do I monitor AI token usage and cost across tools?</h3>
-      <p>Token Tracker is an AI token usage and cost tracker: install it with <code>npx tokentracker-cli</code>, and it monitors token consumption and spend across all 37 tools in one dashboard, with per-model pricing across 2,200+ models so you can see cost by model, project, and time window without manual tracking.</p>
+      <p>Token Tracker is an AI token usage and cost tracker: install it with <code>node bin/tracker.js</code>, and it monitors token consumption and spend across all 48 tools in one dashboard, with per-model pricing across 2,200+ models so you can see cost by model, project, and time window without manual tracking.</p>
 
       <h3>Does Token Tracker work offline?</h3>
-      <p>Yes. Token Tracker is fully local. All parsing, aggregation, and dashboard rendering happen on your machine, and your data never leaves it.</p>
+      <p>Yes. Usage parsing, aggregation, and the dashboard work offline. Refreshing model prices and provider quotas uses the network.</p>
 
       <h2>Resources</h2>
       <ul>
-        <li><a href="https://www.npmjs.com/package/tokentracker-cli">npm: tokentracker-cli</a></li>
+        <li><a href="https://github.com/mohui666/TokenTracker/releases">Desktop releases</a></li>
         <li><a href="https://github.com/mohui666/TokenTracker">GitHub: mohui666/TokenTracker</a></li>
         <li><a href="https://github.com/mohui666/TokenTracker/issues">Report an issue</a></li>
       </ul>
       <p>
-        <strong>Note:</strong> The usage dashboard, rate-limit panel, project attribution, skills browser,
+        <strong>Note:</strong> The usage dashboard, rate-limit panel, project attribution, skills manager,
         and widget previews are part of the local app at <code>http://localhost:7680</code> after install —
         they are not standalone public URLs.
       </p>

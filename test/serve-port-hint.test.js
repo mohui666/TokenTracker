@@ -1,9 +1,12 @@
 const assert = require("node:assert/strict");
+const cp = require("node:child_process");
 const fs = require("node:fs");
 const http = require("node:http");
 const os = require("node:os");
 const path = require("node:path");
 const { test } = require("node:test");
+
+const CURRENT_PACKAGE_VERSION = require("../package.json").version;
 
 const {
   buildPortInUseHint,
@@ -28,7 +31,7 @@ test("serve port collision hint references the published npm package name", () =
   assert.equal(NPM_PACKAGE_NAME, "tokentracker-cli");
   assert.equal(
     buildPortInUseHint(7681),
-    "Port 7681 is still in use after cleanup. Try: npx tokentracker-cli serve --port 7682\n",
+    "Port 7681 is still in use after cleanup. Try: tokentracker serve --port 7682\n",
   );
 });
 
@@ -90,6 +93,17 @@ async function canBind(port) {
   }
 }
 
+async function getFreePort() {
+  const server = http.createServer();
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  const port = server.address().port;
+  await closeServer(server);
+  return port;
+}
+
 test("serve respects explicit port from --port and PORT env", (t) => {
   mockPlatform(t, "darwin");
   assert.deepEqual(parseArgs([], { PORT: "7700" }), {
@@ -113,6 +127,15 @@ test("serve respects explicit port from --port and PORT env", (t) => {
     open: true,
     sync: true,
   });
+});
+
+test("serve does not open a browser when started by a native app", () => {
+  for (const shell of ["macos", "windows", "linux"]) {
+    assert.equal(parseArgs([], { TOKENTRACKER_APP_SHELL: shell }).open, false, shell);
+  }
+  assert.equal(parseArgs([], {}).open, true);
+  assert.equal(parseArgs([], { TOKENTRACKER_APP_SHELL: "cli" }).open, true);
+  assert.equal(parseArgs(["--no-open"], {}).open, false);
 });
 
 // #267: Windows Delivery Optimization (DoSvc) holds 0.0.0.0:7680 on the host,
@@ -222,11 +245,19 @@ test("port cleanup only targets a real TokenTracker package", (t) => {
   const theirs = install("theirs", "some-other-tracker");
   assert.equal(isTokenTrackerServeCommand(`node ${theirs} serve`), false);
 
-  // The npm bin shim is a symlink into the package; realpath must be followed.
+  // Follow realpath through a POSIX bin symlink or a Windows package junction.
+  // Windows file symlinks require privileges that a normal checkout lacks.
   const shimDir = path.join(root, "node_modules", ".bin");
   fs.mkdirSync(shimDir, { recursive: true });
-  const shim = path.join(shimDir, "tokentracker-cli");
-  fs.symlinkSync(ours, shim);
+  let shim;
+  if (process.platform === "win32") {
+    const linkedPackage = path.join(shimDir, "tokentracker-package");
+    fs.symlinkSync(path.dirname(path.dirname(ours)), linkedPackage, "junction");
+    shim = path.join(linkedPackage, "bin", "tracker.js");
+  } else {
+    shim = path.join(shimDir, "tokentracker-cli");
+    fs.symlinkSync(ours, shim);
+  }
   assert.equal(isTokenTrackerServeCommand(`node ${shim} serve`), true);
 
   // The same, end to end: a genuine package under a directory containing
@@ -247,6 +278,35 @@ test("port cleanup only targets a real TokenTracker package", (t) => {
   assert.equal(isTokenTrackerServeCommand("node /srv/other/tracker.js serve"), false);
 });
 
+test("serve-command parsing recognizes spaced Node executable paths without accepting non-Node commands", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "tt-spaced-node-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const executable = path.join(root, "TokenTracker Dev.app", "Contents", "Resources", "EmbeddedServer", process.platform === "win32" ? "node.exe" : "node");
+  const entry = path.join(path.dirname(executable), "tokentracker", "bin", "tracker.js");
+  fs.mkdirSync(path.dirname(entry), { recursive: true });
+  fs.writeFileSync(executable, "fixture");
+  fs.writeFileSync(entry, "");
+  fs.writeFileSync(path.join(path.dirname(path.dirname(entry)), "package.json"), JSON.stringify({ name: NPM_PACKAGE_NAME }));
+
+  const shadowNode = path.join(root, process.platform === "win32" ? "node.exe" : "node");
+  const nestedExecutable = path.join(shadowNode + " tools", path.basename(executable));
+  fs.writeFileSync(shadowNode, "fixture");
+  fs.mkdirSync(path.dirname(nestedExecutable));
+  fs.writeFileSync(nestedExecutable, "fixture");
+
+  for (const quoted of [executable, `"${executable}"`, nestedExecutable]) {
+    const command = `${quoted} ${entry} serve --port 7681`;
+    assert.equal(parseServeScriptPath(command), entry);
+    assert.equal(isTokenTrackerServeCommand(command), true);
+  }
+  assert.equal(parseServeScriptPath(`/usr/bin/python ${executable} ${entry} serve`), null);
+  assert.equal(isTokenTrackerServeCommand(`${executable} ${entry} sync`), false);
+  assert.equal(isTokenTrackerServeCommand(`${executable} /unrelated/bin/tracker.js serve`), false);
+  fs.unlinkSync(executable);
+  assert.equal(isTokenTrackerServeCommand(`${executable} ${entry} serve`), false,
+    "a missing spaced executable cannot establish process identity");
+});
+
 test("port scan is limited to listeners, not everything touching the port", () => {
   // `lsof -i tcp:<port>` matches a socket whose LOCAL *or REMOTE* port matches,
   // so without -sTCP:LISTEN a browser connected to the dashboard is reported
@@ -255,20 +315,259 @@ test("port scan is limited to listeners, not everything touching the port", () =
   assert.match(source, /"-sTCP:LISTEN"/);
 });
 
+function hasLsof() {
+  try {
+    cp.execFileSync("lsof", ["-v"], { stdio: "ignore", timeout: 5000 });
+    return true;
+  } catch (_e) {
+    return false;
+  }
+}
+
+function createHealthyServeFixture(root, serverVersion = CURRENT_PACKAGE_VERSION) {
+  const binDir = path.join(root, "bin");
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(root, "package.json"),
+    JSON.stringify({ name: NPM_PACKAGE_NAME }),
+  );
+  const entry = path.join(binDir, "tracker.js");
+  fs.writeFileSync(
+    entry,
+    [
+      'const http = require("node:http");',
+      'const args = process.argv.slice(2);',
+      'const portIndex = args.indexOf("--port");',
+      'const port = portIndex >= 0 ? Number(args[portIndex + 1]) : 0;',
+      'const server = http.createServer((req, res) => {',
+      '  if (req.url === "/api/local-auth") {',
+      '    res.writeHead(200, { "Content-Type": "application/json" });',
+      `    res.end(JSON.stringify({ token: "fixture", serverVersion: ${JSON.stringify(serverVersion)} }));`,
+      '    return;',
+      '  }',
+      '  res.writeHead(404);',
+      '  res.end();',
+      '});',
+      'server.listen(port, "127.0.0.1", () => {',
+      '  process.stdout.write(String(server.address().port) + "\\n");',
+      '});',
+    ].join("\n"),
+  );
+  return entry;
+}
+
+async function spawnHealthyServeFixture(entry, port = 0) {
+  const child = cp.spawn(
+    process.execPath,
+    [entry, "serve", "--port", String(port)],
+    { stdio: ["ignore", "pipe", "ignore"] },
+  );
+  const reportedPort = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("fixture server never reported a port")), 10000);
+    child.once("error", (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.stdout.once("data", (chunk) => {
+      clearTimeout(timer);
+      resolve(Number(String(chunk).trim()));
+    });
+  });
+  return { child, port: reportedPort };
+}
+
+async function waitForChildExit(child) {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("fixture server did not exit")), 10000);
+    child.once("exit", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+}
+
+async function waitForLocalAuth(port, expectedVersion) {
+  const deadline = Date.now() + 15000;
+  let lastError = null;
+  while (Date.now() < deadline) {
+    try {
+      const payload = await new Promise((resolve, reject) => {
+        const req = http.get(
+          `http://127.0.0.1:${port}/api/local-auth`,
+          { timeout: 1000 },
+          (res) => {
+            let body = "";
+            res.setEncoding("utf8");
+            res.on("data", (chunk) => { body += chunk; });
+            res.on("end", () => {
+              try {
+                resolve({ statusCode: res.statusCode, body: JSON.parse(body) });
+              } catch (error) {
+                reject(error);
+              }
+            });
+          },
+        );
+        req.on("error", reject);
+        req.on("timeout", () => req.destroy(new Error("health check timeout")));
+      });
+      if (payload.statusCode === 200 && payload.body?.serverVersion === expectedVersion) return;
+    } catch (error) {
+      lastError = error;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  throw new Error(`real serve process never became healthy: ${lastError?.message || "timeout"}`);
+}
+
+function collectChildOutput(child) {
+  let stdout = "";
+  let stderr = "";
+  child.stdout?.on("data", (chunk) => { stdout += String(chunk); });
+  child.stderr?.on("data", (chunk) => { stderr += String(chunk); });
+  return {
+    get stdout() { return stdout; },
+    get stderr() { return stderr; },
+  };
+}
+
+test("real serve entry exits duplicate cleanly without replacing the first process", async (t) => {
+  if (!hasLsof()) return t.skip("requires lsof");
+
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "tt-real-serve-duplicate-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+
+  const trackerDir = path.join(home, ".tokentracker", "tracker");
+  fs.mkdirSync(trackerDir, { recursive: true });
+  fs.writeFileSync(path.join(trackerDir, "cursors.json"), "{}\n");
+  fs.writeFileSync(path.join(trackerDir, "config.json"), JSON.stringify({ proxy: { mode: "off" }, telemetry: false }));
+
+  const port = await getFreePort();
+  const entry = path.join(__dirname, "..", "bin", "tracker.js");
+  const env = {
+    ...process.env,
+    HOME: home,
+    USERPROFILE: home,
+    TOKENTRACKER_SKIP_LOCAL_RUNTIME_COPY: "1",
+    // The port contract owns the direct child. Proxy relaunch is covered
+    // separately; killing its wrapper would leave inherited pipes open.
+    TOKENTRACKER_PROXY_ENV_APPLIED: "1",
+  };
+  const args = [entry, "serve", "--port", String(port), "--no-sync", "--no-open"];
+
+  const first = cp.spawn(process.execPath, args, {
+    env,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const firstOutput = collectChildOutput(first);
+  t.after(() => {
+    if (first.exitCode === null && first.signalCode === null) first.kill("SIGKILL");
+  });
+
+  await waitForLocalAuth(port, CURRENT_PACKAGE_VERSION);
+  assert.equal(first.exitCode, null, `first serve exited early: ${firstOutput.stderr}`);
+
+  assert.equal((await fetch(`http://127.0.0.1:${port}/api/auth-bridge/verifier`)).status, 404);
+
+  const second = cp.spawn(process.execPath, args, {
+    env,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const secondOutput = collectChildOutput(second);
+  await waitForChildExit(second);
+
+  assert.equal(second.exitCode, 0, `duplicate serve failed: ${secondOutput.stderr}`);
+  assert.match(
+    secondOutput.stdout,
+    new RegExp(`already active and healthy on port ${port}\\. Exiting duplicate server smoothly\\.`),
+  );
+  assert.equal(first.exitCode, null, "the first real serve process must remain alive");
+  assert.equal(first.signalCode, null, "the first real serve process must not be signalled");
+  assert.equal(await canBind(port), false, "the first real serve process should still own the port");
+});
+
+test("ensurePortFree reuses a healthy server from the same installation", async (t) => {
+  if (!hasLsof()) return t.skip("requires lsof");
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "tt-serve-same-install-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const entry = createHealthyServeFixture(root);
+  const { child, port } = await spawnHealthyServeFixture(entry);
+  t.after(() => child.kill("SIGKILL"));
+
+  let requestedExit = null;
+  await ensurePortFree(port, {
+    currentPackageRoot: root,
+    exitFn: (code) => { requestedExit = code; },
+  });
+
+  assert.equal(requestedExit, 0, "a same-install healthy duplicate should exit successfully");
+  assert.equal(child.exitCode, null, "the existing same-install server must remain alive");
+  assert.equal(child.signalCode, null, "the existing same-install server must not be signalled");
+  assert.equal(await canBind(port), false, "the original server should still own the port");
+});
+
+test("ensurePortFree replaces a healthy server from a stale installation", async (t) => {
+  if (!hasLsof()) return t.skip("requires lsof");
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "tt-serve-stale-install-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const oldRoot = path.join(root, "old");
+  const newRoot = path.join(root, "new");
+  const oldEntry = createHealthyServeFixture(oldRoot);
+  const newEntry = createHealthyServeFixture(newRoot);
+
+  const oldServer = await spawnHealthyServeFixture(oldEntry);
+  t.after(() => oldServer.child.kill("SIGKILL"));
+
+  let requestedExit = false;
+  await ensurePortFree(oldServer.port, {
+    currentPackageRoot: newRoot,
+    exitFn: () => { requestedExit = true; },
+  });
+  await waitForChildExit(oldServer.child);
+
+  assert.equal(requestedExit, false, "a stale installation must not trigger duplicate success");
+  assert.equal(await canBind(oldServer.port), true, "cleanup should release the stale server port");
+
+  const replacement = await spawnHealthyServeFixture(newEntry, oldServer.port);
+  t.after(() => replacement.child.kill("SIGKILL"));
+  assert.equal(replacement.port, oldServer.port, "the new installation should take over the same port");
+});
+
+test("ensurePortFree replaces an old runtime after an in-place upgrade", async (t) => {
+  if (!hasLsof()) return t.skip("requires lsof");
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "tt-serve-in-place-upgrade-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const entry = createHealthyServeFixture(root, "0.0.0-stale");
+  const oldServer = await spawnHealthyServeFixture(entry);
+  t.after(() => oldServer.child.kill("SIGKILL"));
+
+  let requestedExit = false;
+  await ensurePortFree(oldServer.port, {
+    currentPackageRoot: root,
+    exitFn: () => { requestedExit = true; },
+  });
+  await waitForChildExit(oldServer.child);
+
+  assert.equal(requestedExit, false, "an old runtime at the same path must be replaced");
+
+  // Simulate the package files being overwritten in place by an update.
+  createHealthyServeFixture(root, CURRENT_PACKAGE_VERSION);
+  const replacement = await spawnHealthyServeFixture(entry, oldServer.port);
+  t.after(() => replacement.child.kill("SIGKILL"));
+  assert.equal(replacement.port, oldServer.port);
+});
+
 // Proves ensurePortFree consults the identity check rather than merely owning
 // one: a unit test of isTokenTrackerServeCommand alone still passes if the
 // filter is deleted from the kill path.
 test("ensurePortFree leaves an unrelated listener running", async (t) => {
-  const cp = require("node:child_process");
-  const hasLsof = (() => {
-    try {
-      cp.execFileSync("lsof", ["-v"], { stdio: "ignore", timeout: 5000 });
-      return true;
-    } catch (_e) {
-      return false;
-    }
-  })();
-  if (!hasLsof) return t.skip("ensurePortFree is a no-op without lsof");
+  if (!hasLsof()) return t.skip("ensurePortFree is a no-op without lsof");
 
   // A separate process, because ensurePortFree skips its own pid for free.
   const child = cp.spawn(

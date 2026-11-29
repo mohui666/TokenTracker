@@ -1,4 +1,5 @@
 import SwiftUI
+import ServiceManagement
 
 @main
 struct TokenTrackerBarApp: App {
@@ -15,14 +16,11 @@ struct TokenTrackerBarApp: App {
                 // SwiftUI re-syncs the menu, e.g. on activation policy flips.)
                 // Replace the system About item (which gets a default icon on
                 // macOS 26) with a plain button, so it matches the iconless
-                // custom items below; "Check for Updates…" sits right after it.
+                // custom items below.
                 CommandGroup(replacing: .appInfo) {
                     Button(Strings.menuAbout) {
                         NSApp.activate(ignoringOtherApps: true)
                         NSApp.orderFrontStandardAboutPanel(nil)
-                    }
-                    Button(Strings.menuCheckForUpdates) {
-                        UpdateChecker.shared.check(silent: false)
                     }
                 }
                 CommandGroup(replacing: .appSettings) {
@@ -74,15 +72,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var statusBarController: StatusBarController?
     private var lastWakeCatchUpAttemptAt: Date?
-    private let viewModel = DashboardViewModel()
-    private let serverManager = ServerManager()
-    private let launchAtLoginManager = LaunchAtLoginManager()
+    private lazy var viewModel = DashboardViewModel()
+    private lazy var serverManager = ServerManager()
+    private lazy var launchAtLoginManager = LaunchAtLoginManager()
     private lazy var desktopPetController = DesktopPetWindowController(viewModel: viewModel)
     private lazy var dynamicIslandController = DynamicIslandController(viewModel: viewModel)
     private static var userInitiatedQuit = false
     private static let wakeCatchUpDebounceInterval: TimeInterval = 60
 
-    /// Real quit path: popover/Footer Quit buttons, NativeBridge "quit", UpdateChecker relaunch.
+    /// Real quit path: popover/Footer Quit buttons, NativeBridge "quit".
     /// Cmd+Q from the dashboard window goes through `applicationShouldTerminate` and is downgraded
     /// to a window-close so the menu bar item stays alive.
     static func requestQuit() {
@@ -148,8 +146,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // A normal Finder/Dock launch should behave like opening an app, while
         // an SMAppService login launch should remain a quiet menu bar startup.
-        if NSAppleEventManager.shared().currentAppleEvent?
-            .attributeDescriptor(forKeyword: keyAELaunchedAsLogInItem) == nil {
+        // SMAppService spawns via launchd with no launch Apple Event at all, so
+        // treating "currentAppleEvent == nil" as a normal open was the #989 bug.
+        // With Silent Start enabled, no launch shows the dashboard (spec §4).
+        let launchEvent = NSAppleEventManager.shared().currentAppleEvent
+        let launchedAsLoginItem = launchEvent?
+            .attributeDescriptor(forKeyword: keyAELaunchedAsLogInItem) != nil
+        // SMAppService is macOS 13+; the app target still deploys to 12.0, so
+        // the direct call needs an availability guard (pre-13 legacy login
+        // items are still detected via the event's login-item attribute).
+        let loginItemRegistered: Bool
+        if #available(macOS 13, *) {
+            loginItemRegistered = SMAppService.mainApp.status == .enabled
+        } else {
+            loginItemRegistered = false
+        }
+        let silentStart = UserDefaults.standard.bool(forKey: StatusBarController.launchSilentlyKey)
+        let launchedWithStartupArgument = ProcessInfo.processInfo.arguments.contains("--startup")
+        if !silentStart && LoginLaunchPresentationPolicy.shouldOpenDashboardOnLaunch(
+            launchAppleEventPresent: launchEvent != nil,
+            launchedAsLoginItem: launchedAsLoginItem,
+            loginItemRegistered: loginItemRegistered,
+            launchedWithStartupArgument: launchedWithStartupArgument
+        ) {
             DashboardPresentationCoordinator.shared.showDashboard()
         }
 
@@ -159,11 +178,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let serverHealthy = await APIClient.shared.checkServerHealth()
             let isOnline = serverManager.isServerRunning || serverHealthy
             if isOnline {
+                dynamicIslandController.refreshLocalUsage()
                 await viewModel.syncThenLoad()
             }
             viewModel.startAutoRefresh()
 
-            UpdateChecker.shared.check(silent: true)
         }
     }
 
@@ -225,6 +244,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         Task { @MainActor in
             await serverManager.ensureServerRunning()
+            dynamicIslandController.refreshLocalUsage()
             await viewModel.catchUpAfterWakeOrSessionActive(now: now)
         }
     }

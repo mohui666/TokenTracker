@@ -62,7 +62,6 @@ test("App.jsx keeps the local route set", () => {
     '"/sessions"',
     '"/widgets"',
     '"/pet-settings"',
-    '"/service-status"',
     '"/achievements"',
     '"/wrapped"',
   ]) {
@@ -76,7 +75,6 @@ test("App.jsx keeps the local route set", () => {
     "SessionsPage",
     "WidgetsPage",
     "PetPage",
-    "ServiceStatusPage",
     "AchievementsPage",
     "WrappedPage",
     "LandingPage",

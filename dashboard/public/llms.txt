@@ -1,7 +1,7 @@
 # Token Tracker LLMs Index
 
 Token Tracker is a free, open-source, local-first AI coding usage and cost
-tracker for 37 tools. Its distinctive desktop experience includes a pixel pet
+tracker for 48 tools. Its distinctive desktop experience includes a pixel pet
 powered by real token activity, four desktop widgets, and achievements. The
 same data powers a cross-platform CLI, a native macOS menu bar app, a native
 Windows system tray app, and a dashboard. It records token counts and
@@ -9,15 +9,14 @@ timestamps, never prompts, responses, or source code.
 
 ## Project URLs
 - [GitHub repository](https://github.com/mohui666/TokenTracker)
-- [npm package](https://www.npmjs.com/package/tokentracker-cli)
 - [Latest release](https://github.com/mohui666/TokenTracker/releases/latest)
 
 ## Product
-- Install command: `npx tokentracker-cli`
+- Source build: use the instructions in the GitHub repository
 - macOS app: `TokenTrackerBar.dmg` from the latest GitHub Release
 - Windows app: `TokenTracker-Setup.exe` from the latest GitHub Release
 
-## Supported AI coding tools (37)
+## Supported AI coding tools (48)
 - Claude Code
 - Codex CLI
 - AStudio
@@ -26,6 +25,7 @@ timestamps, never prompts, responses, or source code.
 - Antigravity
 - Kiro
 - OpenCode
+- OpenSquilla
 - OpenClaw
 - Every Code
 - Hermes Agent
@@ -35,11 +35,13 @@ timestamps, never prompts, responses, or source code.
 - WorkBuddy
 - Grok Build
 - oh-my-pi
+- OmO
 - pi
 - Dots
 - Prime Agent
 - Craft Agents
 - Reasonix
+- Muse Code
 - Kilo CLI
 - Kilo Code
 - Roo Code
@@ -47,6 +49,7 @@ timestamps, never prompts, responses, or source code.
 - Goose
 - Droid (Factory)
 - Mimo Code
+- DuMate
 - ZCode
 - Qoder
 - AnythingLLM Desktop
@@ -55,6 +58,12 @@ timestamps, never prompts, responses, or source code.
 - TRAE Work CN
 - LM Studio
 - Unsloth Studio
+- Devin CLI
+- Cline
+- MiniMax Code
+- Command Code
+- DeepAI Code
+- TRAE
 
 ## Capabilities
 - Desktop pet that reacts to real token burn, streaks, and rest
@@ -65,12 +74,12 @@ timestamps, never prompts, responses, or source code.
 - Provider-aware deduplication for overlapping and mirrored session sources
 
 ## Post-install local views
-After running `npx tokentracker-cli`, the private dashboard is available at
+After starting the fork’s CLI, the private dashboard is available at
 http://localhost:7680 on the user's own machine. It includes usage, cost,
 limits, projects, heatmap, skills, achievements, widgets, and settings.
 
 ## Policy
-- Local-only: all data stays on the user's machine.
+- Usage stays local. Network requests are limited to model prices and provider quotas.
 - Token counts only; prompts and conversation content are never collected.
 
 ## Contact

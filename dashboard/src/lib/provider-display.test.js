@@ -27,6 +27,11 @@ describe("formatProviderDisplayName", () => {
     expect(formatProviderDisplayName("ACODE")).toBe("AStudio");
   });
 
+  it("uses the Muse Code product name", () => {
+    expect(formatProviderDisplayName("muse")).toBe("Muse Code");
+    expect(formatProviderDisplayName("MUSE")).toBe("Muse Code");
+  });
+
   it("gives Pi routed providers distinct readable names", () => {
     expect(formatProviderDisplayName("pi-anthropic")).toBe("Pi · Anthropic");
     expect(formatProviderDisplayName("PI-GITHUB-COPILOT")).toBe("Pi · GitHub Copilot");
@@ -56,10 +61,48 @@ describe("formatProviderDisplayName", () => {
     expect(formatProviderDisplayName("OMP")).toBe("oh-my-pi");
   });
 
+  it("formats pi as Pi without swallowing the routed pi-<provider> sources", () => {
+    expect(formatProviderDisplayName("pi")).toBe("Pi");
+    expect(formatProviderDisplayName("PI")).toBe("Pi");
+    // Router sources must keep naming the backend, or the pi filter would read
+    // as one provider on the leaderboard.
+    expect(formatProviderDisplayName("pi-anthropic")).toBe("Pi · Anthropic");
+    expect(formatProviderDisplayName("pi-github-copilot")).not.toBe(formatProviderDisplayName("pi"));
+  });
+
+  it("formats omo as OmO without colliding with omp", () => {
+    expect(formatProviderDisplayName("omo")).toBe("OmO");
+    expect(formatProviderDisplayName("OMO")).toBe("OmO");
+    expect(formatProviderDisplayName("omo")).not.toBe(formatProviderDisplayName("omp"));
+  });
+
+  it("formats minimax-code as MiniMax Code", () => {
+    expect(formatProviderDisplayName("minimax-code")).toBe("MiniMax Code");
+    expect(formatProviderDisplayName("MINIMAX-CODE")).toBe("MiniMax Code");
+  });
+
+  it("formats command-code as Command Code", () => {
+    expect(formatProviderDisplayName("command-code")).toBe("Command Code");
+    expect(formatProviderDisplayName("COMMAND_CODE")).toBe("Command Code");
+  });
+
+  it("formats the deepai source as DeepAI Code", () => {
+    expect(formatProviderDisplayName("deepai")).toBe("DeepAI Code");
+    expect(formatProviderDisplayName("DEEPAI")).toBe("DeepAI Code");
+  });
+
   it("uses the registered DeepSeek Harness product name for current and legacy sources", () => {
     expect(formatProviderDisplayName("dsh")).toBe("DeepSeek Harness");
     expect(formatProviderDisplayName("deepseek")).toBe("DeepSeek Harness");
   });
+
+  it.each(["trae", "TRAE", "Trae"])(
+    "uses the catalog-backed international TRAE name for %s",
+    (value) => {
+      expect(formatProviderDisplayName(value)).toBe("TRAE");
+      expect(formatProviderDisplayName(value)).not.toBe(formatProviderDisplayName("trae-cn"));
+    },
+  );
 
   it.each(["trae-cn", "TRAE-CN", "Trae_Cn", "TRAE Work CN"])(
     "uses the catalog-backed TRAE Work CN name for %s",

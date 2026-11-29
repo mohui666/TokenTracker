@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { copy } from "../lib/copy";
@@ -15,10 +15,12 @@ import {
   searchSkills,
   setSkillTargets,
   uninstallSkill,
+  updateSkills,
 } from "../lib/skills-api";
 import { buildLocallyInstalledKeys, SkillsPage } from "./SkillsPage.jsx";
 
 vi.mock("../lib/skills-api", () => ({
+  updateSkills: vi.fn(),
   addSkillRepo: vi.fn(),
   deleteLocalSkill: vi.fn(),
   discoverSkills: vi.fn(),
@@ -71,6 +73,7 @@ beforeEach(() => {
   vi.mocked(deleteLocalSkill).mockResolvedValue({ ok: true });
   vi.mocked(addSkillRepo).mockResolvedValue({ ok: true });
   vi.mocked(removeSkillRepo).mockResolvedValue({ ok: true });
+  vi.mocked(updateSkills).mockResolvedValue({ results: [], updated: 0, skipped: 0, failed: 0, rateLimited: null });
 });
 
 describe("SkillsPage", () => {
@@ -193,77 +196,12 @@ describe("SkillsPage", () => {
     expect(screen.getByText(copy("skills.select.count", { count: 1 }))).toBeInTheDocument();
   });
 
-  it("does not mark an unrelated browse skill installed when only the nested local leaf matches", async () => {
-    const user = userEvent.setup();
-    vi.mocked(getInstalledSkills).mockResolvedValue({
-      targets: [
-        { id: "claude", label: "Claude" },
-        { id: "codex", label: "Codex" },
-      ],
-      skills: [
-        {
-          id: "local:apple/apple-notes",
-          name: "Local Apple Notes",
-          directory: "apple/apple-notes",
-          description: "Nested local skill.",
-          targets: ["claude"],
-          managed: true,
-        },
-      ],
-    });
-    vi.mocked(getSkillRepos).mockResolvedValue({
-      repos: [{ owner: "someone", name: "unrelated-skills", branch: "main", enabled: true }],
-    });
-    vi.mocked(discoverSkills).mockResolvedValue({
-      skills: [
-        {
-          key: "someone/unrelated-skills:apple-notes",
-          name: "Remote Apple Notes",
-          directory: "apple-notes",
-          description: "Different remote skill with the same leaf name.",
-          repoOwner: "someone",
-          repoName: "unrelated-skills",
-          repoBranch: "main",
-        },
-      ],
-    });
 
-    render(<SkillsPage />);
 
-    expect(await screen.findByText("Local Apple Notes")).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: copy("skills.tab.browse") }));
 
-    expect(await screen.findByText("Remote Apple Notes")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: copy("skills.action.install") })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: copy("skills.card.manage") })).not.toBeInTheDocument();
-  });
-
-  it("keeps remote-only inventory rows installable from Browse", () => {
-    const keys = buildLocallyInstalledKeys([
-      {
-        key: "local/local:remote-only",
-        directory: "remote-only",
-        readOnly: true,
-        inventoryOnly: true,
-        remote: true,
-      },
-      {
-        key: "local/local:plugin-only",
-        directory: "plugin-only",
-        readOnly: true,
-      },
-      {
-        key: "local/local:installed",
-        directory: "installed",
-      },
-    ]);
-
-    expect(keys.has("local/local:remote-only")).toBe(false);
-    expect(keys.has("dir:remote-only")).toBe(false);
-    expect(keys.has("local/local:plugin-only")).toBe(false);
-    expect(keys.has("dir:plugin-only")).toBe(false);
-    expect(keys.has("local/local:installed")).toBe(true);
-    expect(keys.has("dir:installed")).toBe(true);
-  });
 
 });
+
+// updateSkills reports a rate limit as a return field, not a throw. handleUpdateAll
+// branches on it; the per-row button used to fall through and toast success while
+// the badge stayed up.

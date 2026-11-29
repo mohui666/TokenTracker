@@ -6,9 +6,9 @@
 
 ### AI に使ったコストを正確に把握 — すべての CLI を横断して
 
-**37 種類の AI コーディングツール**からトークン数を自動収集し、ローカルで集計、美しいダッシュボードで本当のコスト推移を可視化します。クラウドアカウント不要、API キー不要、セットアップ不要 — コマンド 1 つで完了です。
+**48 種類の AI コーディングツール**からトークン数を自動収集し、ローカルで集計、美しいダッシュボードで本当のコスト推移を可視化します。クラウドアカウント不要、API キー不要、セットアップ不要 — コマンド 1 つで完了です。
 
-> **ローカル専用フォーク——クラウド機能はすべて削除済み：リーダーボードも、アカウントログインも、クラウド同期も、テレメトリもありません。利用データがこのデバイスから送信されることは一切ありません。**
+> **ローカル専用フォーク。** 利用履歴は端末内に保存します。モデル価格の更新と利用枠の照会にはネットワークを使用します。
 
 [![npm version](https://img.shields.io/npm/v/tokentracker-cli.svg?color=blue)](https://www.npmjs.com/package/tokentracker-cli)
 [![npm downloads](https://img.shields.io/npm/dm/tokentracker-cli.svg?color=brightgreen)](https://www.npmjs.com/package/tokentracker-cli)
@@ -42,7 +42,12 @@
 > **動作要件**: Node.js **20+**（CLI は macOS / Linux / Windows で動作します。ネイティブデスクトップアプリは macOS（メニューバー）、Windows（システムトレイ）、Linux（AppImage、トレイ）を提供します。Cursor のトークン読み取りは、利用可能であればシステムの `sqlite3` CLI を使用し、対応する Node リリースでは `node:sqlite` にフォールバックします）。
 
 ```bash
-npx tokentracker-cli
+git clone https://github.com/mohui666/TokenTracker.git
+cd TokenTracker
+npm ci
+npm ci --prefix dashboard
+npm run dashboard:build
+node bin/tracker.js
 ```
 
 これだけです。初回実行で hook をインストールし、データを同期して、`http://localhost:7680` でダッシュボードを開きます。
@@ -61,7 +66,7 @@ npx tokentracker-cli
 短いコマンドで使うためグローバルインストール:
 
 ```bash
-npm i -g tokentracker-cli
+npm install -g .
 
 tokentracker              # ダッシュボードを開く
 tokentracker sync         # 手動同期
@@ -74,7 +79,7 @@ tokentracker doctor       # ヘルスチェック
 
 ## ✨ 機能
 
-- 🔌 **37 種類の AI ツールを標準対応** — Claude Code、Codex CLI、AStudio、Cursor、Gemini CLI、Antigravity、Kiro、OpenCode、OpenClaw、Every Code、Hermes Agent、GitHub Copilot、Kimi Code、CodeBuddy、WorkBuddy、Grok Build、oh-my-pi、pi、Dots、Prime Agent、Craft Agents、Reasonix、Kilo CLI、Kilo Code、Roo Code、Zed Agent、Goose、Droid、Mimo Code、ZCode、Qoder、AnythingLLM Desktop、Claude Science、DeepSeek Harness、TRAE Work CN、LM Studio、Unsloth Studio
+- 🔌 **48 種類の AI ツールを標準対応** — Claude Code, Codex CLI, AStudio, Cursor, Gemini CLI, Antigravity, Kiro, OpenCode, OpenSquilla, OpenClaw, Every Code, Hermes Agent, GitHub Copilot, Kimi Code, CodeBuddy, WorkBuddy, WorkBuddy AI, Grok Build, oh-my-pi, OmO, pi, Dots, Prime Agent, Craft Agents, Reasonix, Muse Code, Kilo CLI, Kilo Code, Roo Code, Zed Agent, Goose, Droid, Mimo, DuMate, ZCode, Qoder, AnythingLLM Desktop, Claude Science, DeepSeek Harness, TRAE Work CN, TRAE, LM Studio, Unsloth Studio, Devin CLI, Cline, MiniMax Code, Command Code, DeepAI Code.
 - 🏠 **ローカルファースト** — すべてマシン上で動作。アカウントや API キーなしでログをローカル解析します。
 - 🚀 **ゼロコンフィグ** — Hook は初回実行で自動インストール。0 からダッシュボードまで 30 秒。
 - 📊 **美しいダッシュボード** — 使用トレンド、モデル別コスト内訳、GitHub スタイルのアクティビティヒートマップ、プロジェクト別の帰属表示
@@ -145,7 +150,7 @@ tokentracker doctor       # ヘルスチェック
 | **Claude Code** | ✅ 自動 | `settings.json` 内の SessionEnd hook |
 | **Codex CLI** | ✅ 自動 | `config.toml` 内の TOML notify hook |
 | **AStudio** | ✅ 自動 | `config.toml` に TOML notify hook を書き込み |
-| **Cursor** | ✅ 自動 | API + SQLite の認証トークン |
+| **Cursor** | Quota | Provider quota API |
 | **Kiro** | ✅ 自動 | SQLite + JSONL のハイブリッド |
 | **Gemini CLI** | ✅ 自動 | SessionEnd hook |
 | **OpenCode** | ✅ 自動 | プラグインシステム + SQLite |
@@ -179,7 +184,8 @@ tokentracker doctor       # ヘルスチェック
 | **AnythingLLM Desktop** | ✅ 自動 | パッシブな SQLite リーダー (`anythingllm-desktop/storage/anythingllm.db`、メッセージごとの token 指標のみ) |
 | **Claude Science** | ✅ 自動 | パッシブな SQLite リーダー (`~/.claude-science/operon-cli.db`、`frames` テーブルの token カウンタのみ。prompt・成果物・研究内容は読みません)。ネイティブ Windows 版はなく、Windows では WSL 内で動作するアプリを読み取ります。 |
 | **DeepSeek Harness** | ✅ 自動 | パッシブなセッションリーダー (`~/.dsh/sessions/**/session.jsonl[.zstd]`、セッションヘッダーと assistant イベントを解析し、複数フレームの zstd 展開に対応) |
-| **TRAE Work CN** | ✅ 自動 | **明示的なオプトインが必要です: `TOKENTRACKER_TRAE_CN_USAGE=1` を設定してください。** 使用量の読み取りはローカルに保存されたサインイン認証を TRAE の内部 API に送信するため、有効にするまで何も送信されません。有効化後: ローカル TRAE Work CN のサインイン認証がある場合、実行可能な非バックグラウンド同期中に macOS のサインイン済みアプリから session-token 使用量を読み取ります。内部 API は変更される可能性があります |
+| **TRAE / TRAE CN** | ✅ Auto | Local usage database |
+| **DuMate** (Baidu) | 自動 | OpenCode SQLite パッシブリーダー (`%APPDATA%/qianfan-desktop-app/qianfan_desk_xdg/*/data/opencode/opencode.db`)。独立した `dumate` ソースで再インストール時のコピーを重複排除。`TOKENTRACKER_DUMATE_HOME` で変更可能。[詳細](docs/dumate.md) |
 
 > **プラグインや hook を手動でインストールする必要はありますか?** いいえ。`tokentracker`（または `tokentracker init`）が初回実行ですべて処理します:
 > - **Hook ベース**のツール (Claude Code、Codex、AStudio、Gemini、Every Code、**CodeBuddy**、**WorkBuddy**、**Grok Build**) — ツール自身の設定に SessionEnd hook または TOML notify エントリーを書き込みます。
@@ -201,12 +207,12 @@ tokentracker doctor       # ヘルスチェック
 
 | 機能 | **[TokenTracker](https://github.com/xiufengsun/TokenTracker)** | **[ccusage](https://github.com/ccusage/ccusage)** | **[Tokscale](https://github.com/junhoyeo/tokscale)** |
 |---|:---:|:---:|:---:|
-| **対応 AI ツール数** | **37** | マルチエージェント | マルチエージェント |
+| **対応 AI ツール数** | **48** | マルチエージェント | マルチエージェント |
 | **主なインターフェース** | ネイティブデスクトップアプリ & Web ダッシュボード | ターミナル CLI | ターミナル TUI & CLI |
 | **ローカルファースト解析** | ✅ | ✅ | ✅ |
 | **ネイティブデスクトップアプリ** | ✅ macOS, Windows, Linux | ❌ | ❌ |
 | **デスクトップウィジェット** | ✅ 4 種類 | ❌ | ❌ |
-| **レート制限トラッキング** | ✅ 14 プロバイダー | 限定的（Claude の利用枠） | 複数のプロバイダーに対応 |
+| **レート制限トラッキング** | ✅ 18 プロバイダー | 限定的（Claude の利用枠） | 複数のプロバイダーに対応 |
 | **ターミナル分析** | 基本的な CLI（`status`, `--json`） | 充実した CLI レポート | リッチな対話型 TUI & CLI |
 | **JSON エクスポート** | ✅ | ✅ | ✅ |
 | **公開リーダーボード** | 任意（オプトイン） | ❌ | 任意（`submit`） |

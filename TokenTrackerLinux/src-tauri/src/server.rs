@@ -13,6 +13,21 @@ use std::time::{Duration, Instant};
 
 use crate::paths::RuntimePaths;
 
+#[derive(Default)]
+pub struct DashboardBaseUrl(Mutex<Option<String>>);
+
+impl DashboardBaseUrl {
+    pub fn store(&self, url: String) {
+        if let Ok(mut dashboard_url) = self.0.lock() {
+            *dashboard_url = Some(url);
+        }
+    }
+
+    pub fn get(&self) -> Option<String> {
+        self.0.lock().ok()?.clone()
+    }
+}
+
 const READINESS_PATH: &str = "/functions/tokentracker-user-status";
 
 /// How long to wait for an orphaned server to exit before giving up, and how

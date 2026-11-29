@@ -2,6 +2,7 @@ import React, { useState, useCallback } from "react";
 import { motion } from "motion/react";
 import { ClawdAnimated } from "../../foundation/ClawdAnimated.jsx";
 import { useClawdState } from "../../../hooks/useClawdState.js";
+import { isNativeLinuxApp } from "../../../lib/native-bridge.js";
 
 const DISMISS_KEY = "macAppBannerDismissed";
 const RELEASE_URL = "https://github.com/mohui666/TokenTracker/releases/latest";

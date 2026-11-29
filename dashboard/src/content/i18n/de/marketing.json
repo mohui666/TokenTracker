@@ -111,5 +111,19 @@
   "share.card.annual.estimated_cost": "Geschätzte Kosten",
   "share.card.annual.longest_streak": "Längste Serie",
   "share.card.annual.days_count": "{{days}} Tage",
-  "share.card.annual.top_model": "Top-Modell"
+  "share.card.annual.top_model": "Top-Modell",
+  "limits.settings.bulk_visibility": "Anbieteranzeige",
+  "limits.settings.enabled_count": "{{enabled}} / {{total}} Anbieter aktiviert",
+  "limits.settings.enable_all": "Alle aktivieren",
+  "limits.settings.disable_all": "Alle deaktivieren",
+  "leaderboard.column.total": "Gesamt",
+  "leaderboard.column.kimi": "Kimi",
+  "limits.zcode.reset_bank.batch": "{{time}} ×{{count}}",
+  "limits.zcode.reset_bank.title": "Kontingent-Zurücksetzungen",
+  "limits.zcode.reset_bank.count": "{{count}} verfügbar",
+  "limits.zcode.reset_bank.earliest": "Frühester Ablauf: {{time}}",
+  "limits.zcode.start_grants": "Start-Tarif",
+  "limits.zcode.grant_amount": "{{remaining}} / {{total}} Token verbleibend",
+  "limits.zcode.other_region.title": "{{region}} · {{plan}}",
+  "limits.zcode.other_region.snapshot": "Snapshot aus dem ZCode-Log, {{time}}"
 }

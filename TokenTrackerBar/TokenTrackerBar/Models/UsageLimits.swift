@@ -18,12 +18,18 @@ struct UsageLimitsResponse: Codable, Equatable {
     let qoderCn: QoderLimits?
     let codingPlan: CodingPlanLimits?
     let agentPlan: AgentPlanLimits?
+    let devin: DevinLimits?
+    let workbuddy: WorkbuddyLimits?
+    let workbuddyAi: WorkbuddyLimits?
+    let deepseek: DeepseekLimits?
+    var customCredits: ThreeWindowLimits?
 
     enum CodingKeys: String, CodingKey {
         case fetchedAt = "fetched_at"
-        case claude, codex, cursor, gemini, kimi, kiro, grok, antigravity, copilot, zcode, qoder, qoderCn, codingPlan, agentPlan
+        case claude, codex, cursor, gemini, kimi, kiro, grok, antigravity, copilot, zcode, qoder, qoderCn, codingPlan, agentPlan, devin, workbuddy, workbuddyAi
         case opencodeGo = "opencodeGo"
         case commandCode = "commandCode"
+        case deepseek, customCredits
     }
 }
 
@@ -111,6 +117,10 @@ extension UsageLimitsResponse {
             return guarded(qoder?.configured, qoder?.error, qoder?.primaryWindow?.usedPercent)
         case .qoderUltimate:
             return guarded(qoder?.configured, qoder?.error, qoder?.secondaryWindow?.usedPercent)
+        case .devinDaily:
+            return guarded(devin?.configured, devin?.error, devin?.primaryWindow?.usedPercent)
+        case .devinWeekly:
+            return guarded(devin?.configured, devin?.error, devin?.secondaryWindow?.usedPercent)
         }
     }
 }
@@ -136,10 +146,21 @@ enum UsageLimitsCache {
 
     static func save(
         _ limits: UsageLimitsResponse,
-        defaults: UserDefaults = .standard
+        defaults: UserDefaults = .standard,
+        devinSelected: Bool? = nil
     ) {
-        guard limits.hasAnyProviderWithoutError,
-              let data = try? JSONEncoder().encode(limits) else { return }
+        let adjusted = devinSelected.map { limits.applyingDevinSelection($0) } ?? limits
+        // Opting out must remove persisted quota even when it was the only
+        // usable provider. Ordinary all-error refreshes still keep their cache.
+        if !adjusted.hasAnyProviderWithoutError {
+            let clearedGateway = adjusted.customCredits != nil
+                && load(defaults: defaults)?.customCredits?.configured == true
+            if devinSelected == false || clearedGateway {
+                defaults.removeObject(forKey: defaultsKey)
+            }
+            return
+        }
+        guard let data = try? JSONEncoder().encode(adjusted) else { return }
         defaults.set(data, forKey: defaultsKey)
     }
 
@@ -346,11 +367,36 @@ struct GenericLimitWindow: Codable, Equatable {
     let usedPercent: Double
     let resetAt: String?
     let limitWindowSeconds: Double?
+    let limitCredits: Double?
+    let usedCredits: Double?
+    let remainingCredits: Double?
+    let derivedLimit: Bool?
+
+    init(usedPercent: Double, resetAt: String? = nil, limitWindowSeconds: Double? = nil, limitCredits: Double? = nil, usedCredits: Double? = nil, remainingCredits: Double? = nil, derivedLimit: Bool? = nil) {
+        self.usedPercent = usedPercent
+        self.resetAt = resetAt
+        self.limitWindowSeconds = limitWindowSeconds
+        self.limitCredits = limitCredits
+        self.usedCredits = usedCredits
+        self.remainingCredits = remainingCredits
+        self.derivedLimit = derivedLimit
+    }
+
+    var creditsDetail: String? {
+        guard let total = limitCredits, let used = usedCredits, let remaining = remainingCredits,
+              total.isFinite, used.isFinite, remaining.isFinite, total > 0, used >= 0, remaining >= 0 else { return nil }
+        let detail = Strings.limitCreditsDetail(used: used, total: total, remaining: remaining)
+        return derivedLimit == true ? "\(detail) · \(Strings.dailyCreditBudgetExplanation)" : detail
+    }
 
     enum CodingKeys: String, CodingKey {
         case usedPercent = "used_percent"
         case resetAt = "reset_at"
         case limitWindowSeconds = "limit_window_seconds"
+        case limitCredits = "limit_credits"
+        case usedCredits = "used_credits"
+        case remainingCredits = "remaining_credits"
+        case derivedLimit = "derived_limit"
     }
 }
 
@@ -436,6 +482,14 @@ struct GeminiLimits: Codable, Equatable {
     }
 }
 
+/// One product's share of the Grok pool (Grok Build, Grok Bot, Imagine, …).
+/// `window.usedPercent` is points of the shared cap, not a separate quota.
+struct GrokProductUsage: Codable, Equatable {
+    let product: String?
+    let label: String?
+    let window: GenericLimitWindow?
+}
+
 struct GrokLimits: Codable, Equatable {
     let configured: Bool
     let error: String?
@@ -444,9 +498,11 @@ struct GrokLimits: Codable, Equatable {
     let periodType: String?
     let primaryWindow: GenericLimitWindow?
     let secondaryWindow: GenericLimitWindow?
+    /// Absent on payloads from older servers.
+    let products: [GrokProductUsage]?
 
     enum CodingKeys: String, CodingKey {
-        case configured, error
+        case configured, error, products
         case planLabel = "plan_label"
         case periodType = "period_type"
         case primaryWindow = "primary_window"
@@ -479,14 +535,104 @@ struct ZcodeLimits: Codable, Equatable {
     let primaryWindow: GenericLimitWindow?
     let secondaryWindow: GenericLimitWindow?
     let tertiaryWindow: GenericLimitWindow?
+    let buckets: [ZcodeBucket]?
+    /// Inventory of unused 5h / weekly reset cards (dashboard `reset_credits`).
+    let resetCredits: ZcodeResetCredits?
+    /// Separate Start-plan grant payload (dashboard `start_plan`).
+    let startPlan: ZcodeStartPlan?
 
     enum CodingKeys: String, CodingKey {
-        case configured, error
+        case configured, error, buckets
         case planLabel = "plan_label"
         case planKind = "plan_kind"
         case primaryWindow = "primary_window"
         case secondaryWindow = "secondary_window"
         case tertiaryWindow = "tertiary_window"
+        case resetCredits = "reset_credits"
+        case startPlan = "start_plan"
+    }
+}
+
+/// Unused ZCode reset-card inventory. Cards with a past `expires_at` are filtered
+/// at render time so a stale payload still decodes.
+struct ZcodeResetCredits: Codable, Equatable {
+    let error: String?
+    let fiveHour: [ZcodeResetCard]?
+    let weekly: [ZcodeResetCard]?
+
+    enum CodingKeys: String, CodingKey {
+        case error
+        case fiveHour = "five_hour"
+        case weekly
+    }
+}
+
+struct ZcodeResetCard: Codable, Equatable {
+    let expiresAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case expiresAt = "expires_at"
+    }
+}
+
+/// Start-plan grants shipped beside a coding-plan ZCode card.
+struct ZcodeStartPlan: Codable, Equatable {
+    let configured: Bool
+    let error: String?
+    let planLabel: String?
+    let planKind: String?
+    let buckets: [ZcodeStartPlanBucket]?
+
+    enum CodingKeys: String, CodingKey {
+        case configured, error, buckets
+        case planLabel = "plan_label"
+        case planKind = "plan_kind"
+    }
+}
+
+struct ZcodeStartPlanBucket: Codable, Equatable {
+    let label: String?
+    let entitlementId: String?
+    let planName: String?
+    let period: String?
+    let remainingUnits: Double?
+    let totalUnits: Double?
+    let window: GenericLimitWindow?
+
+    enum CodingKeys: String, CodingKey {
+        case label, window, period
+        case entitlementId = "entitlement_id"
+        case planName = "plan_name"
+        case remainingUnits = "remaining_units"
+        case totalUnits = "total_units"
+    }
+}
+
+/// One ZCode start-plan balance (daily allowance or one-time promotional grant)
+/// when the server still nests balances under top-level `buckets` (legacy).
+struct ZcodeBucket: Codable, Equatable {
+    let label: String?
+    let entitlementId: String?
+    let window: GenericLimitWindow?
+
+    enum CodingKeys: String, CodingKey {
+        case label, window
+        case entitlementId = "entitlement_id"
+    }
+}
+
+extension ZcodeLimits {
+    /// Start-plan buckets that carry a server label, de-duplicated by label; nil when the
+    /// payload predates bucket labels so callers keep their fixed GLM fallback.
+    var labeledBuckets: [(key: String, label: String, window: GenericLimitWindow)]? {
+        var out: [(key: String, label: String, window: GenericLimitWindow)] = []
+        for b in buckets ?? [] {
+            guard let label = b.label, !label.isEmpty, let window = b.window,
+                  !out.contains(where: { $0.label == label }) else { continue }
+            let entitlement = b.entitlementId ?? ""
+            out.append((entitlement.isEmpty ? label : entitlement, label, window))
+        }
+        return out.isEmpty ? nil : out
     }
 }
 
@@ -541,6 +687,7 @@ struct QoderLimits: Codable, Equatable {
     let planLabel: String?
     let primaryWindow: GenericLimitWindow?
     let secondaryWindow: GenericLimitWindow?
+    let tertiaryWindow: GenericLimitWindow?
     let cachedAt: String?
     let stale: Bool?
 
@@ -549,11 +696,12 @@ struct QoderLimits: Codable, Equatable {
         case planLabel = "plan_label"
         case primaryWindow = "primary_window"
         case secondaryWindow = "secondary_window"
+        case tertiaryWindow = "tertiary_window"
         case cachedAt = "cached_at"
     }
 }
 
-struct CodingPlanLimits: Codable, Equatable {
+struct ThreeWindowLimits: Codable, Equatable {
     let configured: Bool
     let error: String?
     let planLabel: String?
@@ -573,7 +721,98 @@ struct CodingPlanLimits: Codable, Equatable {
     }
 }
 
-typealias AgentPlanLimits = CodingPlanLimits
+typealias CodingPlanLimits = ThreeWindowLimits
+typealias AgentPlanLimits = ThreeWindowLimits
+
+/// One WorkBuddy edition's credits (China and AI each publish their own row).
+/// The plan window is the subscription's base credits with its cycle reset;
+/// the secondary window pools every non-plan credit group (gift, top-up and
+/// platform rewards) and carries no reset, mirroring the desktop app's split.
+struct WorkbuddyLimits: Codable, Equatable {
+    let configured: Bool
+    let error: String?
+    let planLabel: String?
+    let primaryWindow: GenericLimitWindow?
+    let secondaryWindow: GenericLimitWindow?
+    let cachedAt: String?
+    let stale: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case configured, error, stale
+        case planLabel = "plan_label"
+        case primaryWindow = "primary_window"
+        case secondaryWindow = "secondary_window"
+        case cachedAt = "cached_at"
+    }
+}
+
+/// Devin (devin.ai): daily + weekly subscription quota read from the official
+/// GetPlanStatus RPC by the local server, keyed by the Devin CLI's saved
+/// sign-in. Mirror of CommandCodeLimits minus the subscription status.
+struct DevinLimits: Codable, Equatable {
+    let configured: Bool
+    let error: String?
+    let planLabel: String?
+    let primaryWindow: GenericLimitWindow?
+    let secondaryWindow: GenericLimitWindow?
+    let cachedAt: String?
+    let stale: Bool?
+    let authActionRequired: String?
+
+    enum CodingKeys: String, CodingKey {
+        case configured, error, stale
+        case planLabel = "plan_label"
+        case primaryWindow = "primary_window"
+        case secondaryWindow = "secondary_window"
+        case cachedAt = "cached_at"
+        case authActionRequired = "auth_action_required"
+    }
+
+    /// The shape published while the Devin provider switch is off — no
+    /// previously fetched windows may outlive the user's selection.
+    static let unconfigured = DevinLimits(
+        configured: false,
+        error: nil,
+        planLabel: nil,
+        primaryWindow: nil,
+        secondaryWindow: nil,
+        cachedAt: nil,
+        stale: nil,
+        authActionRequired: nil
+    )
+}
+
+/// DeepSeek (platform.deepseek.com) is pay-as-you-go with no quota windows:
+/// the official balance endpoint is the only documented programmatic source,
+/// so this carries a balance card — one entry per currency, no bars (#960).
+struct DeepseekLimits: Codable, Equatable {
+    let configured: Bool
+    let error: String?
+    let isAvailable: Bool?
+    let balances: [DeepseekBalance]?
+    let credentialSource: String?
+    let cachedAt: String?
+    let stale: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case configured, error, stale, balances
+        case isAvailable = "is_available"
+        case credentialSource = "credential_source"
+        case cachedAt = "cached_at"
+    }
+}
+
+struct DeepseekBalance: Codable, Equatable {
+    let currency: String
+    let total: Double
+    let granted: Double?
+    let toppedUp: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case currency, total, granted
+        case toppedUp = "topped_up"
+    }
+}
 
 struct AntigravityLimits: Codable, Equatable {
     let configured: Bool
@@ -603,6 +842,20 @@ struct AntigravityLimits: Codable, Equatable {
 /// protect the "last good record" on partial failures (do not overwrite a
 /// previously successful snapshot with an all-error response).
 extension UsageLimitsResponse {
+    /// Calendar budgets use stable keys even when the locale or cap source changes.
+    var customCreditWindows: [(key: String, label: String, window: GenericLimitWindow)] {
+        guard let limits = customCredits, limits.configured, limits.error == nil else { return [] }
+        return [
+            ("daily", Strings.periodDayLabel, limits.primaryWindow),
+            ("weekly", Strings.periodWeekLabel, limits.secondaryWindow),
+            ("monthly", Strings.periodMonthLabel, limits.tertiaryWindow),
+        ].compactMap { key, label, window in
+            guard let window else { return nil }
+            let title = window.derivedLimit == true ? Strings.derivedCreditPeriod(label) : label
+            return (key, title, window)
+        }
+    }
+
     var hasAnyProviderWithoutError: Bool {
         let providers: [(Bool, String?)] = [
             (claude.configured, claude.error),
@@ -621,6 +874,11 @@ extension UsageLimitsResponse {
             (qoderCn?.configured ?? false, qoderCn?.error),
             (codingPlan?.configured ?? false, codingPlan?.error),
             (agentPlan?.configured ?? false, agentPlan?.error),
+            (devin?.configured ?? false, devin?.error),
+            (workbuddy?.configured ?? false, workbuddy?.error),
+            (workbuddyAi?.configured ?? false, workbuddyAi?.error),
+            (deepseek?.configured ?? false, deepseek?.error),
+            (customCredits?.configured ?? false, customCredits?.error),
         ]
         return providers.contains { $0.0 && $0.1 == nil }
     }
@@ -632,7 +890,89 @@ extension UsageLimitsResponse {
         current: UsageLimitsResponse?,
         incoming: UsageLimitsResponse
     ) -> UsageLimitsResponse {
-        guard let current, !incoming.hasAnyProviderWithoutError else { return incoming }
+        guard var current, !incoming.hasAnyProviderWithoutError else { return incoming }
+        // The gateway key or account may have changed since the cached reading.
+        if let gateway = incoming.customCredits {
+            current.customCredits = gateway
+        }
         return current
+    }
+
+    /// Devin rows must never outlive the user's provider selection. While the
+    /// switch is off, retained/cached payloads are rewritten to the
+    /// not-configured shape so views, widgets and reset detection all agree.
+    func applyingDevinSelection(_ selected: Bool) -> UsageLimitsResponse {
+        guard !selected, let devin, devin != .unconfigured else { return self }
+        return UsageLimitsResponse(
+            fetchedAt: fetchedAt,
+            claude: claude,
+            codex: codex,
+            cursor: cursor,
+            gemini: gemini,
+            kimi: kimi,
+            kiro: kiro,
+            grok: grok,
+            antigravity: antigravity,
+            copilot: copilot,
+            zcode: zcode,
+            opencodeGo: opencodeGo,
+            commandCode: commandCode,
+            qoder: qoder,
+            qoderCn: qoderCn,
+            codingPlan: codingPlan,
+            agentPlan: agentPlan,
+            devin: .unconfigured,
+            workbuddy: workbuddy,
+            workbuddyAi: workbuddyAi,
+            deepseek: deepseek,
+            customCredits: customCredits
+        )
+    }
+}
+
+/// Latest-request authority for usage-limits publications. Every refresh takes
+/// a ticket when it starts and a Devin selection transition invalidates every
+/// outstanding ticket immediately — even before the replacement refresh has
+/// begun. Only the newest ticket may publish, so a late response fetched under
+/// a superseded selection (including on→off→on cycles) can never overwrite the
+/// display record, the disk cache, reset detection or boundary scheduling.
+struct UsageLimitsPublicationAuthority {
+    private var generation = 0
+
+    /// Ticket identifying a new refresh. Overlapping same-selection requests
+    /// resolve latest-wins because every begin supersedes the previous ticket.
+    mutating func beginRequest() -> Int {
+        generation += 1
+        return generation
+    }
+
+    /// A selection transition supersedes in-flight work before its replacement
+    /// refresh has even started.
+    mutating func invalidateForSelectionChange() {
+        generation += 1
+    }
+
+    /// `ticket` still owns the publication right only while no newer refresh
+    /// or selection change has superseded it.
+    func isCurrent(_ ticket: Int) -> Bool {
+        ticket == generation
+    }
+
+    /// The publication decision every completed refresh must pass: superseded
+    /// work returns nil and may not touch display, cache, reset detection or
+    /// scheduling; current work returns the display record — incoming unless
+    /// it carries no usable provider while a good record exists — with Devin
+    /// rows rewritten when the selection is off.
+    func publish(
+        ticket: Int,
+        incoming: UsageLimitsResponse,
+        devinSelected: Bool,
+        current: UsageLimitsResponse?
+    ) -> UsageLimitsResponse? {
+        guard isCurrent(ticket) else { return nil }
+        return UsageLimitsResponse.displayRecord(
+            current: current?.applyingDevinSelection(devinSelected),
+            incoming: incoming.applyingDevinSelection(devinSelected)
+        )
     }
 }

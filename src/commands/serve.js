@@ -9,7 +9,6 @@ const { createLocalApiHandler, resolveQueuePath } = require("../lib/local-api");
 const { ensurePricingLoaded } = require("../lib/pricing");
 const { serveStaticFile } = require("../lib/static-server");
 const { openInBrowser } = require("../lib/browser-auth");
-const { maybeShowStarCta } = require("../lib/star-cta");
 
 const DEFAULT_PORT = 7680;
 // Windows Delivery Optimization (DoSvc) listens on 0.0.0.0:7680 on virtually
@@ -21,6 +20,16 @@ const DEFAULT_PORT = 7680;
 const WSL_DEFAULT_PORT = 7681;
 const DEFAULT_MAX_PORT_ATTEMPTS = 20;
 const NPM_PACKAGE_NAME = "tokentracker-cli";
+const CURRENT_PACKAGE_VERSION = (() => {
+  try {
+    const manifest = JSON.parse(
+      fssync.readFileSync(path.resolve(__dirname, "..", "..", "package.json"), "utf8"),
+    );
+    return typeof manifest?.version === "string" ? manifest.version.trim() : "";
+  } catch (_e) {
+    return "";
+  }
+})();
 const LOCAL_BIND_HOST = "127.0.0.1";
 const NATIVE_BACKGROUND_SYNC_INTERVAL_MS = 60_000;
 const STATIC_ASSET_EXTENSIONS = new Set([
@@ -45,7 +54,7 @@ const STATIC_ASSET_EXTENSIONS = new Set([
 ]);
 
 function buildPortInUseHint(port) {
-  return `Port ${port} is still in use after cleanup. Try: npx ${NPM_PACKAGE_NAME} serve --port ${port + 1}\n`;
+  return `Port ${port} is still in use after cleanup. Try: tokentracker serve --port ${port + 1}\n`;
 }
 
 function isPortUnavailableError(error) {
@@ -59,44 +68,25 @@ function getLocalServerUrl(port) {
 async function cmdServe(argv) {
   const opts = parseArgs(argv);
 
-  // 0. First-time setup: if tracker dir doesn't exist, run init first
+  // An explicit port may already belong to this exact installation (for
+  // example a duplicate CLI launch or a native wake/retry). Detect that before
+  // init/sync/runtime repair so the duplicate is a true no-op.
+  if (opts.portExplicit && await isHealthySameInstallation(opts.port)) {
+    writeHealthyDuplicateNotice(opts.port);
+    return;
+  }
+
+  // Resolve paths early so the HTTP listener can bind before first-run init.
+  // Native hosts (Windows especially) probe health with a hard deadline; if we
+  // block on init+first-sync before listen, that deadline kills the child and
+  // the setup never commits cursors.json (#961).
   const { trackerDir, binDir } = await resolveTrackerPaths();
-  if (!fssync.existsSync(path.join(trackerDir, "cursors.json"))) {
-    process.stdout.write("First time? Setting up Token Tracker...\n\n");
-    try {
-      const { cmdInit } = require("./init");
-      await cmdInit(["--yes"]);
-    } catch (e) {
-      process.stdout.write(`Init warning: ${e?.message || e}\n`);
-    }
-  }
 
-  try {
-    const { installLocalTrackerApp, repairRuntimeIntegrations } = require("./init");
-    await installLocalTrackerApp({ appDir: path.join(trackerDir, "app") });
-    const repairResult = await repairRuntimeIntegrations({ trackerDir, binDir, safeMode: true });
-    for (const warning of repairResult?.warnings || []) {
-      process.stdout.write(
-        `Runtime integration repair warning (${warning.integration}): ${warning.error}\n`,
-      );
-    }
-  } catch (e) {
-    process.stdout.write(`Runtime refresh warning: ${e?.message || e}\n`);
-  }
+  // All runtime maintenance and initial sync run after listen. The dashboard
+  // is served from this package, not the hook runtime installed in trackerDir.
+  const needsFirstRunSetup = !fssync.existsSync(path.join(trackerDir, "cursors.json"));
 
-  // 1. Optional sync
-  if (opts.sync) {
-    process.stdout.write("Syncing local data...\n");
-    try {
-      const { cmdSync } = require("./sync");
-      await cmdSync(["--auto"]);
-      process.stdout.write("Sync done.\n");
-    } catch (e) {
-      process.stdout.write(`Sync warning: ${e?.message || e}\n`);
-    }
-  }
-
-  // 2. Resolve paths
+  // Resolve paths
   const queuePath = resolveQueuePath();
   const dashboardDir = resolveDashboardDir();
 
@@ -127,7 +117,14 @@ async function cmdServe(argv) {
   }
 
   // 3. Create handler
-  const handleApi = createLocalApiHandler({ queuePath });
+  const handleApi = createLocalApiHandler({
+    queuePath,
+    // Snapshot the package version at process start. If this installation is
+    // upgraded in place while an old server is still alive, that old process
+    // keeps reporting its old runtime version instead of reading the new
+    // package.json from disk.
+    serverVersion: CURRENT_PACKAGE_VERSION,
+  });
 
   const server = http.createServer(async (req, res) => {
     try {
@@ -153,12 +150,13 @@ async function cmdServe(argv) {
       }
 
       // Static files
-      const served = await serveStaticFile(dashboardDir, url.pathname, res);
+      const acceptEncoding = req.headers["accept-encoding"] || "";
+      const served = await serveStaticFile(dashboardDir, url.pathname, res, { acceptEncoding });
       if (served) return;
 
       // SPA fallback
       if (shouldServeSpaFallback(req, url)) {
-        await serveStaticFile(dashboardDir, "/index.html", res);
+        await serveStaticFile(dashboardDir, "/index.html", res, { acceptEncoding });
         return;
       }
 
@@ -217,7 +215,44 @@ async function cmdServe(argv) {
     }
   }
 
-  await maybeShowStarCta({ trackerDir });
+  // A large Windows runtime copy can take tens of seconds. Health probes and
+  // the dashboard must already work while maintenance is in progress.
+  try {
+    const { installLocalTrackerApp, repairRuntimeIntegrations } = require("./init");
+    await installLocalTrackerApp({ appDir: path.join(trackerDir, "app") });
+    const repairResult = await repairRuntimeIntegrations({ trackerDir, binDir, safeMode: true });
+    for (const warning of repairResult?.warnings || []) {
+      process.stdout.write(
+        `Runtime integration repair warning (${warning.integration}): ${warning.error}\n`,
+      );
+    }
+  } catch (e) {
+    process.stdout.write(`Runtime refresh warning: ${e?.message || e}\n`);
+  }
+
+  if (opts.sync && !needsFirstRunSetup) {
+    process.stdout.write("Syncing local data...\n");
+    try {
+      const { cmdSync } = require("./sync");
+      await cmdSync(["--auto"]);
+      process.stdout.write("Sync done.\n");
+    } catch (e) {
+      process.stdout.write(`Sync warning: ${e?.message || e}\n`);
+    }
+  }
+
+  // First-time setup AFTER the listener is accepting health probes. Init still
+  // runs inline (including first sync) so the dashboard fills in, but native
+  // hosts can mark the server Running without racing that sync (#961).
+  if (needsFirstRunSetup) {
+    process.stdout.write("First time? Setting up Token Tracker...\n\n");
+    try {
+      const { cmdInit } = require("./init");
+      await cmdInit(["--yes"]);
+    } catch (e) {
+      process.stdout.write(`Init warning: ${e?.message || e}\n`);
+    }
+  }
 
   // The Windows desktop app keeps this server alive even when the dashboard
   // window is closed. Provider hooks are the fast path, but they can be removed
@@ -380,9 +415,28 @@ function parseServeScriptPath(command) {
   const value = String(command || "").replaceAll("\0", " ").trim();
   if (!value) return null;
 
-  const executable = /^\S+(?=\s)/.exec(value);
-  if (!executable || !NODE_EXECUTABLE_RE.test(executable[0])) return null;
-  const rest = value.slice(executable[0].length);
+  const firstToken = /^\S+(?=\s)/.exec(value)?.[0];
+  let executable = null;
+  // ps also removes quoting from the executable itself (TokenTracker Dev.app).
+  // Prefer the longest existing Node-file prefix: splitting at the first space
+  // loses the real executable, while blindly consuming through a later "node"
+  // argument could misidentify a non-Node process. Directories do not qualify.
+  const boundaries = [...value.matchAll(/\s+/g)];
+  for (let i = boundaries.length - 1; i >= 0; i--) {
+    const prefix = value.slice(0, boundaries[i].index);
+    const candidate = prefix.replace(/^(["'])(.*)\1$/, "$2");
+    if (!NODE_EXECUTABLE_RE.test(candidate)) continue;
+    try {
+      if (!fssync.statSync(candidate).isFile()) continue;
+      executable = prefix;
+      break;
+    } catch (_e) { /* Unreadable/missing prefixes are not an identity proof. */ }
+  }
+  // Retain bare `node` and the existing no-space command forms. Spaced paths
+  // have no such fallback: without a real file they remain unverified.
+  if (!executable && firstToken && NODE_EXECUTABLE_RE.test(firstToken)) executable = firstToken;
+  if (!executable) return null;
+  const rest = value.slice(executable.length);
 
   SERVE_BOUNDARY_RE.lastIndex = 0;
   for (let match = SERVE_BOUNDARY_RE.exec(rest); match; match = SERVE_BOUNDARY_RE.exec(rest)) {
@@ -410,49 +464,152 @@ function isTrackerPackageRoot(dir) {
   }
 }
 
+function normalizePackageRoot(dir) {
+  try {
+    return fssync.realpathSync(dir);
+  } catch (_e) {
+    return path.resolve(dir);
+  }
+}
+
+const CURRENT_PACKAGE_ROOT = normalizePackageRoot(path.resolve(__dirname, "..", ".."));
+
 // The path shape alone is not identifying: plenty of unrelated projects ship a
 // `bin/tracker.js`, and matching on that would signal one of them. Resolve the
 // script and require a real `${NPM_PACKAGE_NAME}` package around it.
 //
+// Return the resolved package root as well as proving identity. A healthy
+// TokenTracker from another installation is still stale from the perspective
+// of a newly launched bundled/native copy and must be replaceable.
+//
 // Fails closed. A server whose script cannot be resolved -- deleted, or in a
 // mount namespace this process cannot read -- is left alone, so the worst case
 // is a failed bind rather than a killed stranger.
-function isTokenTrackerServeCommand(command) {
+function resolveTokenTrackerPackageRoot(command) {
   const script = parseServeScriptPath(command);
-  if (!script) return false;
+  if (!script) return null;
 
   let resolved;
   try {
     resolved = fssync.realpathSync(script);
   } catch (_e) {
-    return false;
+    return null;
   }
 
   let dir = path.dirname(path.dirname(resolved));
   for (let depth = 0; depth < TRACKER_PACKAGE_SEARCH_DEPTH; depth++) {
-    if (isTrackerPackageRoot(dir)) return true;
+    if (isTrackerPackageRoot(dir)) return normalizePackageRoot(dir);
     const parent = path.dirname(dir);
     if (parent === dir) break;
     dir = parent;
   }
-  return false;
+  return null;
 }
 
-async function ensurePortFree(port) {
-  const pids = findPidOnPort(port);
-  if (pids.length === 0) return;
+function isTokenTrackerServeCommand(command) {
+  return Boolean(resolveTokenTrackerPackageRoot(command));
+}
 
-  // Only stop a verified TokenTracker server. `--port` may name a port owned by
-  // an unrelated application, and failing to bind is far safer than terminating
-  // a process merely because it happens to hold that port.
+async function isHealthyTokenTrackerServer(port, expectedVersion = CURRENT_PACKAGE_VERSION) {
+  if (!expectedVersion) return false;
+  try {
+    return await new Promise((resolve) => {
+      let settled = false;
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        resolve(value);
+      };
+      const req = http.get(
+        "http://127.0.0.1:" + port + "/api/local-auth",
+        { timeout: 1500 },
+        (res) => {
+          if (res.statusCode !== 200) {
+            res.resume();
+            finish(false);
+            return;
+          }
+
+          let body = "";
+          res.setEncoding("utf8");
+          res.on("data", (chunk) => {
+            body += chunk;
+            if (body.length > 4096) {
+              req.destroy();
+              finish(false);
+            }
+          });
+          res.on("end", () => {
+            try {
+              const payload = JSON.parse(body);
+              finish(payload?.serverVersion === expectedVersion);
+            } catch (_e) {
+              finish(false);
+            }
+          });
+          res.on("error", () => finish(false));
+        },
+      );
+      req.on("error", () => finish(false));
+      req.on("timeout", () => {
+        req.destroy();
+        finish(false);
+      });
+    });
+  } catch (_e) {
+    return false;
+  }
+}
+
+function tokenTrackerTargetsOnPort(port) {
   const self = process.pid;
-  const targets = pids.filter(
-    (pid) => pid !== self && isTokenTrackerServeCommand(readProcessCommand(pid)),
+  return findPidOnPort(port)
+    .filter((pid) => pid !== self)
+    .map((pid) => ({
+      pid,
+      packageRoot: resolveTokenTrackerPackageRoot(readProcessCommand(pid)),
+    }))
+    .filter((target) => target.packageRoot);
+}
+
+async function isHealthySameInstallation(port, currentPackageRoot = CURRENT_PACKAGE_ROOT) {
+  const expectedRoot = normalizePackageRoot(currentPackageRoot);
+  const hasSameInstallation = tokenTrackerTargetsOnPort(port)
+    .some((target) => target.packageRoot === expectedRoot);
+  return hasSameInstallation && await isHealthyTokenTrackerServer(port);
+}
+
+function writeHealthyDuplicateNotice(port) {
+  process.stdout.write(
+    `TokenTracker is already active and healthy on port ${port}. Exiting duplicate server smoothly.\n`,
   );
+}
+
+async function ensurePortFree(
+  port,
+  {
+    currentPackageRoot = CURRENT_PACKAGE_ROOT,
+    exitFn = (code) => process.exit(code),
+  } = {},
+) {
+  const targets = tokenTrackerTargetsOnPort(port);
   if (targets.length === 0) return;
 
-  process.stdout.write(`Stopping previous server on port ${port} (pid ${targets.join(", ")})...\n`);
-  for (const pid of targets) {
+  // Reuse only a healthy server from this exact installation. Another
+  // TokenTracker package may be an older global/native bundle; the desktop apps
+  // intentionally replace those so an update cannot keep serving stale code.
+  const expectedRoot = normalizePackageRoot(currentPackageRoot);
+  if (
+    targets.some((target) => target.packageRoot === expectedRoot)
+    && await isHealthyTokenTrackerServer(port)
+  ) {
+    writeHealthyDuplicateNotice(port);
+    exitFn(0);
+    return;
+  }
+
+  process.stdout.write(`Stopping previous server on port ${port} (pid ${targets.map((target) => target.pid).join(", ")})...\n`);
+  for (const { pid } of targets) {
     try {
       process.kill(pid, "SIGTERM");
     } catch (_e) {}
@@ -466,7 +623,7 @@ async function ensurePortFree(port) {
 
   // Re-check identity before escalating: the pid may have exited during the
   // wait above and been recycled by an unrelated process.
-  for (const pid of targets) {
+  for (const { pid } of targets) {
     if (!isTokenTrackerServeCommand(readProcessCommand(pid))) continue;
     try {
       process.kill(pid, "SIGKILL");
@@ -607,7 +764,7 @@ function parseArgs(argv, env = process.env) {
     port: envPort || defaultPort,
     portExplicit: Boolean(envPort),
     wslDefaultPort: !envPort && defaultPort === WSL_DEFAULT_PORT,
-    open: true,
+    open: !["macos", "windows", "linux"].includes(env.TOKENTRACKER_APP_SHELL),
     sync: true,
   };
   for (let i = 0; i < argv.length; i++) {
@@ -638,9 +795,11 @@ module.exports = {
   getLocalServerUrl,
   parseArgs,
   ensurePortFree,
+  isHealthySameInstallation,
   isRunningUnderWsl,
   isTokenTrackerServeCommand,
   parseServeScriptPath,
+  resolveTokenTrackerPackageRoot,
   resolveDefaultPort,
   shouldServeSpaFallback,
   startNativeBackgroundSync,

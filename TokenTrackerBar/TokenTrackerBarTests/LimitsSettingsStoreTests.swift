@@ -8,6 +8,44 @@ final class LimitsSettingsStoreTests: XCTestCase {
     }
     private var cancellables: Set<AnyCancellable> = []
 
+    func testWorkbuddyEditionsStaySplitWithExplicitSwitches() {
+        let (store, _) = makeStore()
+        XCTAssertTrue(store.applyBridgeSnapshot([
+            "providerOrder": ["workbuddyAi", "claude", "workbuddy"],
+            "providerVisibility": ["workbuddy": false, "workbuddyAi": true],
+            "updatedAt": 100,
+        ]))
+        XCTAssertEqual(Array(store.providerOrder.prefix(3)), ["workbuddyAi", "claude", "workbuddy"])
+        XCTAssertFalse(store.isVisible("workbuddy"))
+        XCTAssertTrue(store.isVisible("workbuddyAi"))
+        store.setProviderVisibilityFromMenu("workbuddyAi", isVisible: false)
+        XCTAssertFalse(store.isVisible("workbuddyAi"))
+        XCTAssertFalse(store.isVisible("workbuddy"))
+    }
+
+    func testUnifiedWorkbuddySwitchInheritsIntoAiRow() {
+        let (store, _) = makeStore()
+        XCTAssertTrue(store.applyBridgeSnapshot([
+            "providerOrder": ["workbuddy"],
+            "providerVisibility": ["workbuddy": false],
+            "updatedAt": 100,
+        ]))
+        XCTAssertFalse(store.isVisible("workbuddy"))
+        XCTAssertFalse(store.isVisible("workbuddyAi"))
+    }
+
+    func testWorkbuddyCreditAmountsDecodeWithoutAffectingOlderWindows() throws {
+        let data = Data(#"{"used_percent":50.586,"limit_credits":500,"used_credits":252.93,"remaining_credits":247.07}"#.utf8)
+        let window = try JSONDecoder().decode(GenericLimitWindow.self, from: data)
+        XCTAssertEqual(window.limitCredits, 500)
+        XCTAssertEqual(window.usedCredits, 252.93)
+        XCTAssertEqual(window.remainingCredits, 247.07)
+        XCTAssertTrue(window.creditsDetail?.contains("252.93") == true)
+        XCTAssertTrue(window.creditsDetail?.contains("247.07") == true)
+        let old = try JSONDecoder().decode(GenericLimitWindow.self, from: Data(#"{"used_percent":20}"#.utf8))
+        XCTAssertNil(old.creditsDetail)
+    }
+
     override func tearDown() {
         cancellables.removeAll()
         super.tearDown()
@@ -167,6 +205,58 @@ final class LimitsSettingsStoreTests: XCTestCase {
         XCTAssertEqual(defaults.stringArray(forKey: "LimitsProviderOrder")?.prefix(2), ["codex", "claude"])
         XCTAssertEqual(defaults.dictionary(forKey: "LimitsProviderVisibility")?["claude"] as? Bool, false)
         XCTAssertEqual(defaults.object(forKey: "LimitsPreferencesUpdatedAt") as? Int64, 50)
+    }
+
+    // MARK: - Devin opt-in selection
+
+    /// Devin's visibility switch doubles as the consent to read CLI
+    /// credentials: it must default OFF while every other provider stays on.
+    func testDevinDefaultsOffWhileOtherProvidersStayOn() {
+        let (store, _) = makeStore()
+
+        XCTAssertFalse(store.isVisible("devin"))
+        XCTAssertEqual(store.providerVisibility["devin"], false)
+        for id in LimitsSettingsStore.allProviders where id != "devin" {
+            XCTAssertTrue(store.isVisible(id), "\(id) must stay on")
+        }
+        XCTAssertTrue(LimitsSettingsStore.optInProviders.contains("devin"))
+    }
+
+    func testStoredDevinTrueSurvivesReloadAsTheExplicitSelection() {
+        let (store, defaults) = makeStore()
+        XCTAssertFalse(store.isVisible("devin"))
+
+        defaults.set(["devin": true], forKey: "LimitsProviderVisibility")
+        let reloaded = LimitsSettingsStore(userDefaults: defaults)
+
+        XCTAssertTrue(reloaded.isVisible("devin"))
+        XCTAssertEqual(reloaded.providerVisibility["devin"], true)
+    }
+
+    func testBridgeSnapshotWithoutDevinKeepsItOff() {
+        let (store, _) = makeStore()
+
+        XCTAssertTrue(store.applyBridgeSnapshot([
+            "providerVisibility": ["claude": true],
+            "updatedAt": NSNumber(value: 1),
+        ]))
+
+        XCTAssertFalse(store.isVisible("devin"))
+        XCTAssertEqual(store.providerVisibility["devin"], false)
+    }
+
+    func testMenuTogglePersistsTheSingleSelectionFact() {
+        let (store, defaults) = makeStore()
+
+        store.setProviderVisibilityFromMenu("devin", isVisible: true)
+        XCTAssertTrue(store.isVisible("devin"))
+        XCTAssertEqual(
+            defaults.dictionary(forKey: "LimitsProviderVisibility")?["devin"] as? Bool,
+            true
+        )
+
+        store.setProviderVisibilityFromMenu("devin", isVisible: false)
+        XCTAssertFalse(store.isVisible("devin"))
     }
 
     private func makeStore(

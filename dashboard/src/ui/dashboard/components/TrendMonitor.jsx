@@ -1,6 +1,6 @@
 import React from "react";
 import { motion, useReducedMotion } from "motion/react";
-import { Maximize2 } from "lucide-react";
+import { ChevronRight, Maximize2 } from "lucide-react";
 import { copy, getCopyLocale } from "../../../lib/copy";
 import { cn } from "../../../lib/cn";
 import { useCurrency } from "../../../hooks/useCurrency.js";
@@ -13,6 +13,8 @@ import {
   granularityFromPeriod,
 } from "../../../lib/trend-stats";
 import { TrendMonitorZoomModal } from "./TrendMonitorZoomModal";
+import { Link } from "react-router-dom";
+import { sessionModelKey, trendSessionsPath } from "../../../lib/sessions-insights";
 
 function interpolateQuantile(sortedValues, ratio) {
   if (!Array.isArray(sortedValues) || sortedValues.length === 0) return 0;
@@ -25,7 +27,7 @@ function interpolateQuantile(sortedValues, ratio) {
   return sortedValues[lower] + (sortedValues[upper] - sortedValues[lower]) * weight;
 }
 
-export function getTrendMonitorScale(values) {
+export function getTrendMonitorScale(values, { clipOutliers = true } = {}) {
   const finiteValues = Array.isArray(values)
     ? values.filter((value) => Number.isFinite(value) && value > 0).sort((a, b) => a - b)
     : [];
@@ -41,7 +43,7 @@ export function getTrendMonitorScale(values) {
   const rawMax = finiteValues.at(-1) ?? 0;
   let effectiveMax = rawMax;
 
-  if (finiteValues.length >= 4) {
+  if (clipOutliers && finiteValues.length >= 4) {
     const q1 = interpolateQuantile(finiteValues, 0.25);
     const q3 = interpolateQuantile(finiteValues, 0.75);
     const iqr = Math.max(q3 - q1, 0);
@@ -141,7 +143,7 @@ export function mergeModelSegments(models) {
     const value = Number(rawValue);
     if (!Number.isFinite(value) || value <= 0) continue;
     const name = String(rawName).trim() || "unknown";
-    const key = name.toLowerCase();
+    const key = sessionModelKey(name);
     const current = byKey.get(key);
     if (!current) {
       byKey.set(key, { name, value, displayWeight: value });
@@ -218,6 +220,8 @@ const TrendBar = React.memo(function TrendBar({
   totalBars,
   onMouseEnter,
   onMouseLeave,
+  onSelect,
+  label,
 }) {
   const shouldReduceMotion = useReducedMotion();
   const kind = getBarKind(row, value);
@@ -256,6 +260,16 @@ const TrendBar = React.memo(function TrendBar({
       style={{ originY: 1 }}
       onMouseEnter={(e) => onMouseEnter(e, row, value, segments, kind, displayValue)}
       onMouseLeave={onMouseLeave}
+      role="button"
+      tabIndex={0}
+      aria-label={label}
+      onClick={(e) => onSelect(e, row, value, segments, kind, displayValue)}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          onSelect(e, row, value, segments, kind, displayValue);
+        }
+      }}
     >
       {/* 纵向整列 Hover 引导条 */}
       <div className="absolute inset-x-0 top-0 bottom-0 bg-oai-gray-100/70 dark:bg-white/[0.08] opacity-0 group-hover:opacity-100 transition-opacity duration-150 pointer-events-none" />
@@ -389,6 +403,46 @@ export function computeInterpolatedSeries(rawValues) {
   return out;
 }
 
+const TOOLTIP_GAP_PX = 10;
+const TOOLTIP_EDGE_MARGIN_PX = 8;
+
+// The vertical band (viewport coordinates) the tooltip may occupy: the window,
+// narrowed by every ancestor that clips or scrolls (the app's main pane, modal
+// bodies). A tooltip kept inside this band can never extend the scroll height
+// of the container that hosts the chart.
+function getTrendTooltipBand(el) {
+  let top = 0;
+  let bottom = document.documentElement.clientHeight || window.innerHeight;
+  for (let node = el; node && node !== document.body; node = node.parentElement) {
+    const overflowY = window.getComputedStyle(node).overflowY;
+    if (!overflowY || overflowY === "visible") continue;
+    const rect = node.getBoundingClientRect();
+    top = Math.max(top, rect.top);
+    bottom = Math.min(bottom, rect.bottom);
+  }
+  return { top: top + TOOLTIP_EDGE_MARGIN_PX, bottom: bottom - TOOLTIP_EDGE_MARGIN_PX };
+}
+
+// Below the chart is the preferred side. When the visible area below can't
+// hold the tooltip it moves above the chart instead of overflowing: content
+// hanging past the bottom grows the scroll height, so scrolling into it moves
+// the bar out from under the cursor, the tooltip unmounts, the scroll height
+// snaps back and the bar lands under the cursor again — an endless loop.
+// `prefer: "above"` keeps a sweep above once it has moved there, so adjacent
+// bars with different model counts don't alternate sides.
+export function chooseTrendTooltipPlacement({ columnTop, columnBottom, height, band, prefer = null }) {
+  const needed = height + TOOLTIP_GAP_PX;
+  const spaceBelow = band.bottom - columnBottom;
+  const spaceAbove = columnTop - band.top;
+  if (prefer === "above" && spaceAbove >= needed) return { side: "above", maxHeight: null };
+  if (spaceBelow >= needed) return { side: "below", maxHeight: null };
+  if (spaceAbove >= needed) return { side: "above", maxHeight: null };
+  // Neither side fits: use the roomier one and cap the height to stay visible.
+  const side = spaceBelow >= spaceAbove ? "below" : "above";
+  const space = side === "below" ? spaceBelow : spaceAbove;
+  return { side, maxHeight: Math.max(0, Math.floor(space - TOOLTIP_GAP_PX)) };
+}
+
 export function TrendMonitor({
   rows,
   from,
@@ -415,6 +469,7 @@ export function TrendMonitor({
   // drill-down without mutating the dashboard's state. Only used (and only
   // present) on the standalone card; null disables the maximize button.
   zoomConfig = null,
+  onSessionDrilldown = null,
 }) {
   const series = React.useMemo(
     () => (Array.isArray(rows) && rows.length ? rows : []),
@@ -434,10 +489,10 @@ export function TrendMonitor({
     return {
       rawValues: raw,
       seriesValues: padded,
-      scale: getTrendMonitorScale(padded),
+      scale: getTrendMonitorScale(padded, { clipOutliers: period !== "total" }),
       interpolatedValues: computeInterpolatedSeries(raw),
     };
-  }, [series]);
+  }, [series, period]);
 
   const { currency, rate } = useCurrency();
   const { formatTokens, formatTokensTooltip } = useTokenFormat();
@@ -449,80 +504,135 @@ export function TrendMonitor({
   );
 
   const [hoveredBar, setHoveredBar] = React.useState(null);
-  const [tooltipPos, setTooltipPos] = React.useState({ x: 0, y: 0, shiftX: 0, flipDown: false });
+  const [tooltipPos, setTooltipPos] = React.useState({ x: 0, y: 0, shiftX: 0, flipDown: false, maxHeight: null });
+  const [pinned, setPinned] = React.useState(false);
+  const tooltipRef = React.useRef(null);
+  const tooltipBoxRef = React.useRef(null);
+  const anchorBarRef = React.useRef(null);
+  const sweepSideRef = React.useRef(null);
+  const selectedBarRef = React.useRef(null);
+  const focusSessionLink = React.useRef(false);
+  const sessionLinkRef = React.useRef(null);
+  const sessionDay = onSessionDrilldown && pinned && granularity === "daily" &&
+    hoveredBar?.kind === "real" && hoveredBar.row?.day;
+
+  React.useLayoutEffect(() => {
+    if (sessionDay && focusSessionLink.current) sessionLinkRef.current?.focus({ preventScroll: true });
+    focusSessionLink.current = false;
+  }, [sessionDay]);
   const [isZoomOpen, setIsZoomOpen] = React.useState(false);
   const containerRef = React.useRef(null);
-  const hideTimeoutRef = React.useRef(null);
-
-  const handleBarMouseEnter = React.useCallback((e, row, value, segments, kind, displayValue) => {
-    if (hideTimeoutRef.current) {
-      clearTimeout(hideTimeoutRef.current);
-      hideTimeoutRef.current = null;
-    }
-
-    const timeLabel = formatBucketRange(row, granularity, locale);
-    setHoveredBar({
-      row,
-      value,
-      segments,
-      timeLabel,
-      kind,
-      displayValue,
-    });
-
-    // 优先寻找真实柱状图定位，以防外层 hover 容器导致 top 坐标上移
-    // 注意：data-trend-bar="true" 绑定在子级 segment 上，它的 parentElement 才是整根柱子的实体容器包装 div
-    const barEl = e.currentTarget.querySelector('[data-trend-bar="true"]');
-    const rect = barEl && barEl.parentElement
-      ? barEl.parentElement.getBoundingClientRect()
-      : e.currentTarget.getBoundingClientRect();
+  const showBar = React.useCallback((e, row, value, segments, kind, displayValue) => {
+    setHoveredBar({ row, value, segments, timeLabel: formatBucketRange(row, granularity, locale), kind, displayValue });
+    const rect = e.currentTarget.getBoundingClientRect();
     const container = containerRef.current;
     if (!container) return;
-
+    anchorBarRef.current = e.currentTarget;
     const containerRect = container.getBoundingClientRect();
     const x = rect.left - containerRect.left + rect.width / 2;
-    const y = rect.top - containerRect.top;
+    const halfWidth = Math.min(140, containerRect.width / 2);
+    const shiftX = Math.max(halfWidth, Math.min(x, containerRect.width - halfWidth)) - x;
+    // Anchor to the full-height column rather than the variable bar top.
+    // Keep zoom details inside its scrollable chart pane. Elsewhere start below
+    // the chart; the layout effect below may move it above once measured.
+    setTooltipPos({ x, y: (isZoom ? rect.top : rect.bottom) - containerRect.top, shiftX, flipDown: true, maxHeight: null });
+  }, [granularity, locale, isZoom]);
 
-    // 自适应横向防溢出
-    const halfWidth = 140;
-    let shiftX = 0;
-    if (x < halfWidth) {
-      shiftX = halfWidth - x;
-    } else if (x > containerRect.width - halfWidth) {
-      shiftX = (containerRect.width - halfWidth) - x;
-    }
+  // Runs before paint, so the user never sees the unmeasured placement.
+  React.useLayoutEffect(() => {
+    if (!hoveredBar || isZoom) return;
+    const anchor = anchorBarRef.current;
+    const container = containerRef.current;
+    const box = tooltipBoxRef.current;
+    if (!anchor || !container || !box) return;
+    const rect = anchor.getBoundingClientRect();
+    const { side, maxHeight } = chooseTrendTooltipPlacement({
+      columnTop: rect.top,
+      columnBottom: rect.bottom,
+      height: box.offsetHeight,
+      band: getTrendTooltipBand(container),
+      prefer: sweepSideRef.current,
+    });
+    sweepSideRef.current = side;
+    const y = (side === "below" ? rect.bottom : rect.top) - container.getBoundingClientRect().top;
+    const flipDown = side === "below";
+    setTooltipPos((prev) =>
+      prev.y === y && prev.flipDown === flipDown && prev.maxHeight === maxHeight
+        ? prev
+        : { ...prev, y, flipDown, maxHeight },
+    );
+  }, [hoveredBar, isZoom]);
 
-    // Flip the tooltip below the bar when there isn't room above it. Tall zoom
-    // bars sit near the top of the chart, so an upward tooltip would be clipped
-    // by the chart container. `y` is the bar top relative to the container top.
-    const estTooltipHeight =
-      96 + (isZoom ? 22 : 0) + (segments.length ? Math.min(segments.length * 30 + 24, 174) : 0);
-    const flipDown = y < estTooltipHeight + 12;
+  const handleChartMouseLeave = React.useCallback(() => {
+    sweepSideRef.current = null;
+  }, []);
 
-    setTooltipPos({ x, y, shiftX, flipDown });
-  }, [isZoom, granularity, locale]);
-
+  const handleBarMouseEnter = React.useCallback((...args) => {
+    if (!pinned) showBar(...args);
+  }, [pinned, showBar]);
   const handleBarMouseLeave = React.useCallback(() => {
-    if (hideTimeoutRef.current) clearTimeout(hideTimeoutRef.current);
-    hideTimeoutRef.current = setTimeout(() => {
+    if (!pinned) setHoveredBar(null);
+  }, [pinned]);
+  const handleBarSelect = React.useCallback((e, ...args) => {
+    if (pinned && selectedBarRef.current === e.currentTarget) {
+      setPinned(false);
       setHoveredBar(null);
-    }, 150);
-  }, []);
-
-  const handleTooltipMouseEnter = React.useCallback(() => {
-    if (hideTimeoutRef.current) {
-      clearTimeout(hideTimeoutRef.current);
-      hideTimeoutRef.current = null;
+      return;
     }
-  }, []);
+    selectedBarRef.current = e.currentTarget;
+    focusSessionLink.current = e.type === "keydown";
+    showBar(e, ...args);
+    setPinned(true);
+  }, [pinned, showBar]);
 
-  const handleTooltipMouseLeave = React.useCallback(() => {
-    handleBarMouseLeave();
-  }, [handleBarMouseLeave]);
+  // Geometry is measured when a bar is selected. Once an ancestor scrolls or
+  // the viewport resizes, that placement may overflow again (including pinned
+  // details). Close it rather than retaining a stale anchor. Scrolling inside
+  // the details themselves must keep the pinned panel open.
+  React.useEffect(() => {
+    if (!hoveredBar || isZoom) return;
+    const dismissStalePlacement = (event) => {
+      if (event.type === "scroll" && event.target instanceof Node && tooltipRef.current?.contains(event.target)) return;
+      setPinned(false);
+      setHoveredBar(null);
+      sweepSideRef.current = null;
+    };
+    window.addEventListener("resize", dismissStalePlacement);
+    window.addEventListener("scroll", dismissStalePlacement, true);
+    return () => {
+      window.removeEventListener("resize", dismissStalePlacement);
+      window.removeEventListener("scroll", dismissStalePlacement, true);
+    };
+  }, [hoveredBar, isZoom]);
+
+  React.useEffect(() => {
+    if (!pinned) return;
+    const dismiss = (event) => {
+      if (event.type === "keydown" ? event.key !== "Escape" :
+        tooltipRef.current?.contains(event.target) || selectedBarRef.current?.contains(event.target)) return;
+      if (event.type === "keydown" && tooltipRef.current?.contains(document.activeElement)) {
+        selectedBarRef.current?.focus({ preventScroll: true });
+      }
+      setPinned(false);
+      setHoveredBar(null);
+    };
+    document.addEventListener("pointerdown", dismiss);
+    document.addEventListener("keydown", dismiss);
+    return () => {
+      document.removeEventListener("pointerdown", dismiss);
+      document.removeEventListener("keydown", dismiss);
+    };
+  }, [pinned]);
+
+  React.useEffect(() => {
+    setPinned(false);
+    setHoveredBar(null);
+  }, [series, granularity, locale]);
 
   return (
     <div
       ref={containerRef}
+      data-trend-chart={onSessionDrilldown ? "" : undefined}
       className={cn(
         "relative",
         !embedded &&
@@ -565,7 +675,10 @@ export function TrendMonitor({
               />
             ))}
           </div>
-          <div className={cn("flex items-end gap-0.5 relative z-0", chartHeightClass)}>
+          <div
+            className={cn("flex items-end gap-0.5 relative z-0", chartHeightClass)}
+            onMouseLeave={handleChartMouseLeave}
+          >
             {seriesValues.length > 0 ? (
               seriesValues.map((value, index) => {
                 const row = series[index];
@@ -587,6 +700,8 @@ export function TrendMonitor({
                     totalBars={seriesValues.length}
                     onMouseEnter={handleBarMouseEnter}
                     onMouseLeave={handleBarMouseLeave}
+                    onSelect={handleBarSelect}
+                    label={formatBucketRange(row, granularity, locale)}
                   />
                 );
               })
@@ -646,29 +761,45 @@ export function TrendMonitor({
       {hoveredBar && (
         <div
           data-trend-tooltip="true"
-          onMouseEnter={handleTooltipMouseEnter}
-          onMouseLeave={handleTooltipMouseLeave}
-          className="absolute z-[9999] w-0 h-0 transition-all duration-100 ease-out"
+          ref={tooltipRef}
+          data-pinned={pinned}
+          className={cn("absolute z-[9999] w-0 h-0", pinned ? "pointer-events-auto" : "pointer-events-none")}
           style={{
             left: `${tooltipPos.x}px`,
             top: `${tooltipPos.y}px`,
           }}
         >
-          {/* Tooltip 玻璃外框（底边固定在柱子上方） */}
+          {/* Tooltip 玻璃外框（默认在图表下方；下方可见空间不足时移到图表上方，见 chooseTrendTooltipPlacement） */}
           <div
+            ref={tooltipBoxRef}
             className={cn(
               "absolute left-0 backdrop-blur-md bg-white/95 dark:bg-oai-gray-900/95 border border-oai-gray-200/50 dark:border-oai-gray-800/50 shadow-xl rounded-xl p-3.5 max-w-[280px] min-w-[220px] flex flex-col gap-2 animate-in fade-in zoom-in-95 duration-100",
               tooltipPos.flipDown ? "top-[10px]" : "bottom-[10px]",
+              tooltipPos.maxHeight != null && "overflow-y-auto",
             )}
             style={{
               transform: `translateX(calc(-50% + ${tooltipPos.shiftX}px))`,
+              ...(tooltipPos.maxHeight != null && { maxHeight: `${tooltipPos.maxHeight}px` }),
             }}
           >
+            {!pinned && <p className="text-[10px] text-oai-gray-400">{copy("trend.monitor.pin_hint")}</p>}
             {/* 顶栏 */}
-            <div className="flex items-center justify-between border-b border-oai-gray-100 dark:border-oai-gray-800/80 pb-1.5">
+            <div className="flex items-center justify-between gap-2 border-b border-oai-gray-100 dark:border-oai-gray-800/80 pb-1.5">
               <span className="text-[11px] font-semibold text-oai-gray-500 dark:text-oai-gray-400">
                 {hoveredBar.timeLabel}
               </span>
+              {sessionDay && (
+                <Link
+                  ref={sessionLinkRef}
+                  to={trendSessionsPath(sessionDay)}
+                  onClick={onSessionDrilldown}
+                  aria-label={copy("trend.monitor.sessions")}
+                  className="-my-1 inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-sm py-1 text-[10px] leading-4 text-oai-gray-500 hover:text-oai-gray-800 focus-visible:outline focus-visible:outline-1 focus-visible:outline-offset-2 dark:text-oai-gray-400 dark:hover:text-oai-gray-200"
+                >
+                  {copy("nav.sessions")}
+                  <ChevronRight aria-hidden="true" className="size-3 rtl:rotate-180" />
+                </Link>
+              )}
               {hoveredBar.kind === "predicted" && (
                 <span className="text-[9px] font-semibold uppercase tracking-wider text-oai-gray-400 dark:text-oai-gray-500">
                   {copy("trend.monitor.predicted")}
@@ -740,7 +871,11 @@ export function TrendMonitor({
                               className="font-medium text-oai-gray-750 dark:text-oai-gray-200 truncate max-w-[130px]"
                               title={name}
                             >
-                              {name}
+                              {sessionDay && type === "model" ? (
+                                <Link to={trendSessionsPath(sessionDay, name)} onClick={onSessionDrilldown}
+                                  aria-label={copy("trend.monitor.model_sessions", { model: name })}
+                                  className="underline decoration-oai-gray-300 underline-offset-2 hover:text-oai-gray-900 dark:decoration-oai-gray-600 dark:hover:text-oai-gray-100">{name}</Link>
+                              ) : name}
                             </span>
                             <div className="flex items-center gap-1.5 shrink-0">
                               <span

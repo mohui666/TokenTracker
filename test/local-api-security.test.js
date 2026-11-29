@@ -467,3 +467,47 @@ test("local sync rejects requests without the local auth token", async () => {
     restore();
   }
 });
+
+test("the local server exposes pricing refresh without restoring cloud routes", async (t) => {
+  const fs = require("node:fs/promises");
+  const { createLocalApiHandler } = require("../src/lib/local-api");
+  const pricing = require("../src/lib/pricing");
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "tt-fork-pricing-"));
+  t.after(async () => {
+    pricing.resetPricingForTests();
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+  const requests = [];
+  pricing.resetPricingForTests();
+  await pricing.ensurePricingLoaded({
+    cachePath: path.join(dir, "pricing.json"),
+    fetchImpl: async ({ url }) => {
+      requests.push(url);
+      return { "fixture-model": { input_cost_per_token: requests.length / 1e6 } };
+    },
+  });
+  const api = createLocalApiHandler({ queuePath: path.join(dir, "queue.jsonl") });
+  for (const route of [
+    "/api/auth/session", "/api/runtime-config.js", "/functions/tokentracker-cloud-sync-pref",
+    "/functions/tokentracker-account-summary", "/functions/tokentracker-ingest", "/api/deepseek-status",
+  ]) {
+    assert.equal(await api(createRequest(), createResponse(), new URL(route, "http://localhost")), false);
+  }
+  const url = new URL("http://localhost/functions/tokentracker-pricing");
+  const unauthorized = createResponse();
+  await api(createRequest({ method: "POST" }), unauthorized, url);
+  assert.equal(unauthorized.statusCode, 401);
+  assert.equal(requests.length, 1);
+
+  const token = await getLocalAuthToken(api);
+  const refreshed = createResponse();
+  await api(createRequest({
+    method: "POST",
+    headers: { "x-tokentracker-local-auth": token },
+  }), refreshed, url);
+  assert.equal(refreshed.statusCode, 200);
+  assert.equal(JSON.parse(refreshed.body).ok, true);
+  assert.equal(pricing.getModelPricing("fixture-model").input, 2);
+  assert.equal(requests.length, 2);
+  assert.ok(requests.every(url => url.startsWith("https://raw.githubusercontent.com/BerriAI/litellm/")));
+});

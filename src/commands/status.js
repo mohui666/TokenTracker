@@ -3,6 +3,7 @@ const path = require("node:path");
 const fs = require("node:fs/promises");
 const fssync = require("node:fs");
 const pkg = require("../../package.json");
+const { resolveDumateDbPaths } = require("../lib/dumate");
 
 const { readJson } = require("../lib/fs");
 const { readCursorStateSummary } = require("../lib/cursor-store");
@@ -14,6 +15,7 @@ const {
   buildAcodeNotifyCmd,
   isManagedNotifyCmd,
 } = require("../lib/codex-config");
+const { countRecordOnlyFiles, formatRecordOnlyWarning } = require("../lib/codex-usage-record");
 const {
   isClaudeHookConfigured,
   areClaudeUsageHooksConfigured,
@@ -56,20 +58,30 @@ const {
   resolveWorkbuddyProjectFiles,
   resolveOmpSessionFiles,
   resolveOmpAgentDir,
+  resolveOmoSessionFiles,
+  resolveOmoAgentDir,
+  resolveMinimaxCodeSessionFiles,
+  resolveMinimaxCodeSessionsDir,
   resolvePiSessionFiles,
   resolvePiAgentDir,
   piAgentDirCollidesWithOmp,
   resolvePrimeAgentSessionFiles,
   resolvePrimeAgentDir,
+  resolveDeepaiCodeSessionsDir,
+  resolveDeepaiCodeSessionFiles,
   resolveCraftSessionFiles,
   resolveCraftConfigDir,
   resolveReasonixHome,
   resolveReasonixTelemetryFiles,
+  resolveMuseHome,
+  resolveMuseSessionFiles,
   resolveKilocodeTaskFiles,
   resolveRoocodeTaskFiles,
+  resolveClineSessionFilesWithStatus,
   resolveZedDbPath,
   resolveLmstudioHome,
   resolveLmstudioLogFiles,
+  resolveOpenSquillaDbPaths,
   resolveUnslothDbPath,
   resolveQoderDbPaths,
   resolveQoderCnDbPaths,
@@ -78,11 +90,14 @@ const {
   listQoderNewSessionFiles,
   resolveClaudeScienceDbPaths,
   resolveAnythingllmDbPath,
+  resolveDevinDbPath,
   resolveGooseDbPath,
   listDroidSettingsFiles,
   resolveDroidSessionsDir,
   resolveDshHomes,
   resolveDshSessionFiles,
+  resolveCommandCodeHomes,
+  resolveCommandCodeSessionFiles,
   resolveTraeStoragePath,
   readTraeEntitlementFromStorage,
   resolveGrokBuildSessions,
@@ -93,17 +108,23 @@ const {
   resolveCopilotAppDbPath,
   resolveCopilotAppDbPaths,
   probeWslDistros,
+  resolveZcodeInstallPaths,
 } = require("../lib/rollout");
-const {
-  TRAE_CN_USAGE_ENV,
-  isTraeCnUsageEnabled,
-  resolveTraeCnStoragePath,
-  readTraeCnAuthFromStorage,
-  extractTraeCnToken,
-} = require("../lib/trae-cn-config");
 const wsl = require("../lib/wsl-probe");
+const {
+  T3_ANTIGRAVITY_REL,
+  discoverT3AntigravityBrainDirs,
+  formatAntigravityHostStatus,
+} = require("../lib/antigravity-discovery");
 const { getWslMode, isInvalidWslMode, shouldProbeWsl, discoverWslHome } = wsl;
-const { resolveInstallPaths, resolveZcodeNativeDbPath } = require("../lib/install-resolver");
+const { resolveInstallPaths, resolveZcodeNativeDbPath, resolveMimoNativeDbPath } = require("../lib/install-resolver");
+const {
+  describeScanRootOrigin,
+  describeScanRootState,
+  hasAnyScanChild,
+  resolveEnvRoot,
+  resolveScanRoots,
+} = require("../lib/scan-roots");
 const { probeGrokHookState, resolveGrokHome } = require("../lib/grok-hook");
 const { probeOmpHookState } = require("../lib/omp-hook");
 
@@ -181,7 +202,9 @@ async function cmdStatus(argv = []) {
   const openclawSignalPath = path.join(trackerDir, "openclaw.signal");
   const throttlePath = path.join(trackerDir, "sync.throttle");
   const syncSkipPath = path.join(trackerDir, "sync.skip.json");
-  const codexHome = process.env.CODEX_HOME || path.join(home, ".codex");
+  // Normalized like sync (a relative CODEX_HOME is anchored to home, not cwd)
+  // so status lists exactly the root sync walks.
+  const codexHome = resolveEnvRoot("codex", { env: process.env, home }) || path.join(home, ".codex");
   const codexConfigPath = path.join(codexHome, "config.toml");
   const acodeHome = process.env.TOKENTRACKER_ACODE_HOME || path.join(home, ".acode");
   const acodeConfigPath = path.join(acodeHome, "config.toml");
@@ -194,6 +217,11 @@ async function cmdStatus(argv = []) {
   );
   const workbuddySettingsPath = path.join(
     resolveWorkbuddyHome(process.env) || path.join(home, ".workbuddy"),
+    "settings.json",
+  );
+  // WorkBuddy AI — international build, sibling home (~/.workbuddy-ai).
+  const workbuddyAiSettingsPath = path.join(
+    resolveWorkbuddyHome(process.env, "workbuddy-ai") || path.join(home, ".workbuddy-ai"),
     "settings.json",
   );
   const geminiConfigDir = resolveGeminiConfigDir({ home, env: process.env });
@@ -210,9 +238,41 @@ async function cmdStatus(argv = []) {
   const claudeHookCommand = buildClaudeHookCommand(notifyPath);
   const codebuddyHookCommand = buildHookCommand(notifyPath, "codebuddy");
   const workbuddyHookCommand = buildHookCommand(notifyPath, "workbuddy");
+  const workbuddyAiHookCommand = buildHookCommand(notifyPath, "workbuddy-ai");
   const geminiHookCommand = buildGeminiHookCommand(notifyPath);
 
+  const configPath = path.join(trackerDir, "config.json");
+  const config = await readJson(configPath);
+  // Extra scan roots (#657): CODEX_HOME / CLAUDE_CONFIG_DIR of this process
+  // plus config.scanRoots, resolved exactly as sync does, so status lists every
+  // root sync walks — this is the output users paste when usage looks wrong.
+  const scanRoots = resolveScanRoots({
+    home,
+    env: process.env,
+    config,
+    base: { codex: [codexHome], claude: [path.join(home, ".claude")] },
+  });
+  const extraScanRoots = [];
+  for (const provider of ["codex", "claude"]) {
+    for (const entry of scanRoots[provider]) {
+      if (entry.origin === "native") continue;
+      extraScanRoots.push({
+        provider,
+        origin: describeScanRootOrigin(entry, provider),
+        path: entry.path,
+        exists: entry.exists,
+        error: entry.error || null,
+      });
+    }
+  }
+  const describeExtraScanRoot = (root) =>
+    `${root.provider} ${root.origin}: ${root.path}${describeScanRootState(root)}`;
+  const scanRootsLine = extraScanRoots.length > 0
+    ? `- Extra scan roots: ${extraScanRoots.map(describeExtraScanRoot).join(" | ")}`
+    : null;
   const { cursors } = await readCursorStateSummary({ trackerDir, cursorsPath });
+  const codexRecordOnlyWarning = formatRecordOnlyWarning(countRecordOnlyFiles(cursors));
+
   // Written by sync whenever it had to skip a run. Present here so a stalled
   // parse has a visible cause instead of only a frozen "Last parse".
   const syncSkip = await readJson(syncSkipPath);
@@ -247,6 +307,10 @@ async function cmdStatus(argv = []) {
   const workbuddyHookConfigured = await isClaudeHookConfigured({
     settingsPath: workbuddySettingsPath,
     hookCommand: workbuddyHookCommand,
+  });
+  const workbuddyAiHookConfigured = await isClaudeHookConfigured({
+    settingsPath: workbuddyAiSettingsPath,
+    hookCommand: workbuddyAiHookCommand,
   });
   const geminiHookConfigured = await isGeminiHookConfigured({
     settingsPath: geminiSettingsPath,
@@ -379,6 +443,10 @@ async function cmdStatus(argv = []) {
       ? wsl.discoverWslHome(".claude")
       : null;
     if (wslClaudeHomeStatus) claudeHomesStatus.push({ dir: wslClaudeHomeStatus, label: "WSL" });
+    for (const entry of scanRoots.claude) {
+      if (entry.origin === "native" || !entry.exists) continue;
+      claudeHomesStatus.push({ dir: entry.path, label: describeScanRootOrigin(entry, "claude") });
+    }
     for (const { dir, label } of claudeHomesStatus) {
       const projects = path.join(dir, "projects");
       try {
@@ -413,11 +481,30 @@ async function cmdStatus(argv = []) {
     ? fssync.existsSync(path.join(workbuddyHome, "workbuddy.db"))
     : false;
 
+  const workbuddyAiHome = resolveWorkbuddyHome(process.env, "workbuddy-ai");
+  const workbuddyAiInstalled = Boolean(workbuddyAiHome && fssync.existsSync(workbuddyAiHome));
+  const workbuddyAiFiles = workbuddyAiInstalled
+    ? resolveWorkbuddyProjectFiles(process.env, "workbuddy-ai")
+    : [];
+  const workbuddyAiDbExists = workbuddyAiInstalled
+    ? fssync.existsSync(path.join(workbuddyAiHome, "workbuddy.db"))
+    : false;
+
   // oh-my-pi — passive scan + optional notify extension.
   const ompAgentDir = resolveOmpAgentDir(process.env);
   const ompInstalled = Boolean(ompAgentDir) && fssync.existsSync(path.join(ompAgentDir, "sessions"));
   const ompFiles = ompInstalled ? resolveOmpSessionFiles(process.env) : [];
   const ompHookState = await probeOmpHookState({ home, trackerDir, env: process.env });
+
+  // OmO — passive scan only (no hooks).
+  const omoAgentDir = resolveOmoAgentDir(process.env);
+  const omoInstalled = Boolean(omoAgentDir) && fssync.existsSync(path.join(omoAgentDir, "sessions"));
+  const omoFiles = omoInstalled ? resolveOmoSessionFiles(process.env) : [];
+
+  // MiniMax Code — passive scan only (no hooks).
+  const minimaxCodeSessionsDir = resolveMinimaxCodeSessionsDir(process.env);
+  const minimaxCodeInstalled = Boolean(minimaxCodeSessionsDir) && fssync.existsSync(minimaxCodeSessionsDir);
+  const minimaxCodeFiles = minimaxCodeInstalled ? resolveMinimaxCodeSessionFiles(process.env) : [];
 
   // pi (@mariozechner/pi-coding-agent) — passive scan only (no hooks).
   // Skip when its agent dir collides with omp's; sync would dedupe anyway.
@@ -431,6 +518,11 @@ async function cmdStatus(argv = []) {
   const primeAgentInstalled = Boolean(primeAgentDir) && fssync.existsSync(path.join(primeAgentDir, "sessions"));
   const primeAgentFiles = primeAgentInstalled ? resolvePrimeAgentSessionFiles(process.env) : [];
 
+  // DeepAI Code — passive scan of the pi-style sessions it embeds.
+  const deepaiCodeSessionsDir = resolveDeepaiCodeSessionsDir(process.env);
+  const deepaiCodeInstalled = Boolean(deepaiCodeSessionsDir) && fssync.existsSync(deepaiCodeSessionsDir);
+  const deepaiCodeFiles = deepaiCodeInstalled ? resolveDeepaiCodeSessionFiles(process.env) : [];
+
   // Craft Agents — passive scan only (no hooks).
   const craftConfigDir = resolveCraftConfigDir(process.env);
   const craftInstalled = Boolean(craftConfigDir && fssync.existsSync(craftConfigDir));
@@ -440,6 +532,10 @@ async function cmdStatus(argv = []) {
   const reasonixHome = resolveReasonixHome(process.env);
   const reasonixInstalled = Boolean(reasonixHome && fssync.existsSync(reasonixHome));
   const reasonixFiles = reasonixInstalled ? resolveReasonixTelemetryFiles(process.env) : [];
+
+  // Muse Code (Meta) — passive scan of per-session session.jsonl logs.
+  const museInstalled = fssync.existsSync(path.join(resolveMuseHome(process.env), "sessions"));
+  const museFiles = museInstalled ? resolveMuseSessionFiles(process.env) : [];
 
   // Kilo CLI (kilo.ai @kilocode/plugin) — passive scan of kilo.db.
   const xdgDataHome = process.env.XDG_DATA_HOME || path.join(home, ".local", "share");
@@ -455,11 +551,12 @@ async function cmdStatus(argv = []) {
   const kiloInstalled = kiloActive.length > 0;
   const kiloDbPath = kiloActive.join(" | ");
 
+  const dumateDbPaths = resolveDumateDbPaths({ home });
+  const dumateInstalled = dumateDbPaths.length > 0;
+  const dumateDbPath = dumateDbPaths.join(" | ");
+
   // Mimo (mimocode — OpenCode-fork SQLite) — passive scan of mimocode.db.
-  const mimoHome = process.env.MIMO_HOME || path.join(xdgDataHome, "mimocode");
-  const mimoNativeValue = process.platform === "win32" && typeof process.env.APPDATA === "string"
-    ? path.join(process.env.APPDATA.trim(), "mimocode", "mimocode.db")
-    : path.join(mimoHome, "mimocode.db");
+  const mimoNativeValue = resolveMimoNativeDbPath({ home });
   const wslMimoDir = process.platform === "win32" && wsl.shouldProbeWsl(process.env)
     ? wsl.discoverWslHome(".local/share/mimocode")
     : null;
@@ -473,7 +570,10 @@ async function cmdStatus(argv = []) {
   const wslZcodeDir = process.platform === "win32" && wsl.shouldProbeWsl(process.env)
     ? wsl.discoverWslHome(".zcode")
     : null;
-  const zcodePaths = resolveInstallPaths({ nativeValue: zcodeNativeValue, wslValue: wslZcodeDir ? path.join(wslZcodeDir, "cli", "db", "db.sqlite") : null });
+  const zcodePaths = resolveZcodeInstallPaths(
+    { nativeValue: zcodeNativeValue, wslValue: wslZcodeDir ? path.join(wslZcodeDir, "cli", "db", "db.sqlite") : null },
+    process.env, { cursors },
+  );
   const zcodeActive = formatResolvedPaths(zcodePaths);
   const zcodeInstalled = zcodeActive.length > 0;
   const zcodeDbPath = zcodeActive.join(" | ");
@@ -587,6 +687,7 @@ async function cmdStatus(argv = []) {
     const dirs = [
       path.join(geminiPaths.native, "antigravity", "brain"),
       path.join(geminiPaths.native, "antigravity-ide", "brain"),
+      path.join(geminiPaths.native, "antigravity-insiders", "brain"),
       path.join(geminiPaths.native, "antigravity-cli", "brain"),
     ];
     if (dirs.some(d => { try { return fssync.existsSync(d); } catch (_) { return false; } })) {
@@ -597,12 +698,28 @@ async function cmdStatus(argv = []) {
     const dirs = [
       path.join(geminiPaths.wsl, "antigravity", "brain"),
       path.join(geminiPaths.wsl, "antigravity-ide", "brain"),
+      path.join(geminiPaths.wsl, "antigravity-insiders", "brain"),
       path.join(geminiPaths.wsl, "antigravity-cli", "brain"),
     ];
     if (dirs.some(d => { try { return fssync.existsSync(d); } catch (_) { return false; } })) {
       antigravityActive.push(`WSL: ${geminiPaths.wsl}`);
     }
   }
+  const extraT3Parents = [];
+  if (process.platform === "win32" && shouldProbeWsl(process.env)) {
+    const wslT3Home = discoverWslHome(".t3");
+    if (wslT3Home) extraT3Parents.push(path.join(wslT3Home, T3_ANTIGRAVITY_REL));
+  }
+  const antigravityHost = await discoverT3AntigravityBrainDirs({
+    home,
+    env: process.env,
+    parents: extraT3Parents,
+  });
+  const antigravityHostLines = formatAntigravityHostStatus(antigravityHost.reports);
+  for (const line of antigravityHostLines) {
+    if (line.startsWith("T3: ")) antigravityActive.push(line);
+  }
+  const antigravityHostNotes = antigravityHostLines.filter((line) => !line.startsWith("T3: "));
   const antigravityInstalled = antigravityActive.length > 0;
 
   // Codex CLI (passive sessions scan). Mirrors the sync resolution exactly
@@ -610,7 +727,7 @@ async function cmdStatus(argv = []) {
   // users are asked to paste when Codex usage looks wrong, so it must list
   // every root sync actually walks — and no empty shell sync would skip.
   const codexPaths = resolveInstallPaths({
-    nativeValue: process.env.CODEX_HOME || path.join(home, ".codex"),
+    nativeValue: codexHome,
     wslDir: ".codex",
     requireAnyChild: ["sessions", "archived_sessions"],
     union: true,
@@ -618,6 +735,11 @@ async function cmdStatus(argv = []) {
   // Both children, matching requireAnyChild above: an install holding only
   // archived_sessions/ is counted by sync and must not read as "not detected".
   const codexActive = formatResolvedPaths(codexPaths, ["sessions", "archived_sessions"]);
+  for (const entry of scanRoots.codex) {
+    if (entry.origin === "native" || !entry.exists) continue;
+    if (!hasAnyScanChild(entry.path, ["sessions", "archived_sessions"])) continue;
+    codexActive.push(`${describeScanRootOrigin(entry, "codex")}: ${entry.path}`);
+  }
   const codexInstalledStatus = codexActive.length > 0;
 
   const acodePaths = resolveInstallPaths({
@@ -646,6 +768,21 @@ async function cmdStatus(argv = []) {
   const roocodeTaskFiles = resolveRoocodeTaskFiles(process.env);
   const roocodeInstalled = roocodeTaskFiles.length > 0;
 
+  // Cline CLI v3 / desktop app — passive scan of
+  // <home>/data/sessions/*/<session>.messages.json (Cline's own data dir, not
+  // the VS Code globalStorage the Roo/Kilo forks still use).
+  const clineScan = resolveClineSessionFilesWithStatus(process.env);
+  const clineSessionFiles = clineScan.files;
+  const clineInstalled = clineSessionFiles.length > 0;
+  const clineSessionsDirCount = new Set(
+    clineSessionFiles.map((file) => path.dirname(path.dirname(file.filePath))),
+  ).size;
+  const clineDiscoveryError = clineScan.errors.length > 0
+    ? clineScan.errors
+      .map(({ root, error }) => `${root}: ${error.code ? `${error.code}: ` : ""}${error.message}`)
+      .join("; ")
+    : null;
+
   // Zed Agent — passive read of threads.db across all model providers
   // (hosted "zed.dev" and bring-your-own alike). threadTotals tracks one entry
   // per thread we've surfaced usage for, so its size distinguishes "DB present
@@ -669,15 +806,37 @@ async function cmdStatus(argv = []) {
   const dshSessionsDir = dshHomes.map((homeDir) => path.join(homeDir, "sessions")).join(", ");
   const dshSessionFiles = await resolveDshSessionFiles(process.env);
   const dshInstalled = dshSessionFiles.length > 0;
+  let commandCodeProjectsDir = "";
+  let commandCodeSessionFiles = [];
+  let commandCodeDiscoveryError = null;
+  try {
+    commandCodeProjectsDir = resolveCommandCodeHomes(process.env)
+      .map((homeDir) => path.join(homeDir, "projects"))
+      .join(", ");
+    commandCodeSessionFiles = await resolveCommandCodeSessionFiles(process.env);
+  } catch (error) {
+    // Discovery stays strict for sync, but a provider read error must not
+    // suppress the rest of the status diagnostics.
+    commandCodeDiscoveryError = `${error?.code ? `${error.code}: ` : ""}${error?.message || String(error)}`;
+  }
+  const commandCodeInstalled = commandCodeSessionFiles.length > 0;
   const lmstudioHome = resolveLmstudioHome(process.env);
   const lmstudioLogFiles = await resolveLmstudioLogFiles(process.env);
   const lmstudioInstalled = lmstudioLogFiles.length > 0;
+  const opensquillaDbPaths = resolveOpenSquillaDbPaths(process.env)
+    .filter((dbPath) => fssync.existsSync(dbPath));
+  const opensquillaInstalled = opensquillaDbPaths.length > 0;
   const unslothDbPath = resolveUnslothDbPath(process.env);
   const unslothInstalled = Boolean(unslothDbPath && fssync.existsSync(unslothDbPath));
 
-  // Trae SOLO (ByteDance AI IDE) — passive entitlement snapshot reader.
+  // Devin CLI (Cognition) — passive reader of message_nodes usage metrics.
+  const devinDbPath = resolveDevinDbPath(process.env);
+  const devinInstalled = Boolean(devinDbPath && fssync.existsSync(devinDbPath));
+
+  const { resolveTraeDbPaths } = require("../lib/trae-db");
+  const traeDbPaths = resolveTraeDbPaths(process.env);
   const traeStoragePath = resolveTraeStoragePath(process.env);
-  const traeInstalled = Boolean(traeStoragePath);
+  const traeInstalled = Boolean(traeStoragePath || traeDbPaths.length);
   // Render path for the entitlement snapshot: read it straight from the
   // Trae Local State storage.json via the shared parser. The queue stays
   // token-count-only, so the status read path never depends on queue rows
@@ -685,34 +844,6 @@ async function cmdStatus(argv = []) {
   const traeEntitlement = traeInstalled
     ? readTraeEntitlementFromStorage(traeStoragePath)
     : null;
-
-  // Trae SOLO CN — opt-in usage-API reader. Unlike the passive entitlement
-  // reader above, this source sends the locally stored sign-in JWT to TRAE's
-  // official API, so status surfaces the opt-in flag, the resolved storage
-  // path, and whether the auth blob decrypts — the three inputs a "why is my
-  // TRAE CN data missing" diagnosis needs.
-  // A resolvable default path does NOT mean the app is installed - the
-  // macOS/Windows resolver always derives one. Match the sync path semantics
-  // exactly: installed iff the storage file actually exists on disk.
-  const traeCnStoragePath = resolveTraeCnStoragePath({ env: process.env, home });
-  const traeCnInstalled = Boolean(
-    traeCnStoragePath && fssync.existsSync(traeCnStoragePath),
-  );
-  let traeCnAuthState = "not-signed-in";
-  if (traeCnInstalled) {
-    try {
-      const traeCnAuth = readTraeCnAuthFromStorage({ env: process.env, home, platform: process.platform });
-      if (traeCnAuth) {
-        extractTraeCnToken(traeCnAuth);
-        traeCnAuthState = "readable";
-      }
-    } catch (error) {
-      // Distinguish a real IO failure (unreadable) from present-but-bad
-      // data (malformed); neither ever carries storage contents.
-      traeCnAuthState = error?.code === "TRAE_CN_STORAGE_UNREADABLE" ? "unreadable" : "malformed";
-    }
-  }
-  const traeCnUsageOptIn = isTraeCnUsageEnabled(process.env);
 
   // Grok Build (xAI TUI)
   const grokHookState = await probeGrokHookState({ home, trackerDir, env: process.env });
@@ -877,6 +1008,7 @@ async function cmdStatus(argv = []) {
       openclaw_session_plugin: Boolean(openclawSessionPluginState?.configured),
       codebuddy: Boolean(codebuddyHookConfigured),
       workbuddy: Boolean(workbuddyHookConfigured),
+      "workbuddy-ai": Boolean(workbuddyAiHookConfigured),
       grok: Boolean(grokHookState?.configured),
     },
   });
@@ -885,6 +1017,7 @@ async function cmdStatus(argv = []) {
     const summary = {
       version: pkg.version,
       generated_at: new Date().toISOString(),
+      extra_scan_roots: extraScanRoots,
       queue: {
         size_bytes: queueSize,
       },
@@ -907,6 +1040,7 @@ async function cmdStatus(argv = []) {
         openclaw_legacy: Boolean(openclawHookState?.configured),
         codebuddy: codebuddyInstalled ? Boolean(codebuddyHookConfigured) : null,
         workbuddy: workbuddyInstalled ? Boolean(workbuddyHookConfigured) : null,
+        "workbuddy-ai": workbuddyAiInstalled ? Boolean(workbuddyAiHookConfigured) : null,
         grok: grokInstalled ? Boolean(grokHookState?.configured) : null,
       },
       providers: {
@@ -938,6 +1072,9 @@ async function cmdStatus(argv = []) {
         workbuddy: workbuddyInstalled
           ? { installed: true, files: workbuddyFiles.length }
           : { installed: false },
+        workbuddy_ai: workbuddyAiInstalled
+          ? { installed: true, files: workbuddyAiFiles.length }
+          : { installed: false },
         omp: ompInstalled || ompHookState.ompPresent
           ? {
               installed: true,
@@ -946,11 +1083,20 @@ async function cmdStatus(argv = []) {
               notify_extension_path: ompHookState.extensionPath || null,
             }
           : { installed: false },
+        omo: omoInstalled
+          ? { installed: true, files: omoFiles.length }
+          : { installed: false },
+        minimax_code: minimaxCodeInstalled
+          ? { installed: true, files: minimaxCodeFiles.length }
+          : { installed: false },
         pi: piInstalled
           ? { installed: true, files: piFiles.length }
           : { installed: false },
         prime_agent: primeAgentInstalled
           ? { installed: true, files: primeAgentFiles.length }
+          : { installed: false },
+        deepai: deepaiCodeInstalled
+          ? { installed: true, files: deepaiCodeFiles.length }
           : { installed: false },
         craft: craftInstalled
           ? { installed: true, files: craftFiles.length }
@@ -958,11 +1104,17 @@ async function cmdStatus(argv = []) {
         reasonix: reasonixInstalled
           ? { installed: true, files: reasonixFiles.length }
           : { installed: false },
+        muse: museInstalled
+          ? { installed: true, files: museFiles.length }
+          : { installed: false },
         anythingllm: anythingllmInstalled
           ? { installed: true, detail: anythingllmDbPath }
           : { installed: false },
         kilo_cli: kiloInstalled
           ? { installed: true, detail: kiloDbPath }
+          : { installed: false },
+        dumate: dumateInstalled
+          ? { installed: true, detail: dumateDbPath }
           : { installed: false },
         mimo: mimoInstalled
           ? { installed: true, detail: mimoDbPath }
@@ -985,6 +1137,15 @@ async function cmdStatus(argv = []) {
         roocode: roocodeInstalled
           ? { installed: true, files: roocodeTaskFiles.length }
           : { installed: false },
+        cline: clineInstalled
+          ? {
+              installed: true,
+              files: clineSessionFiles.length,
+              ...(clineDiscoveryError ? { error: clineDiscoveryError } : {}),
+            }
+          : clineDiscoveryError
+            ? { installed: false, error: clineDiscoveryError }
+            : { installed: false },
         zed: zedInstalled ? { installed: true, detail: zedDbPath } : { installed: false },
         goose: gooseInstalled
           ? { installed: true, detail: gooseDbPath }
@@ -995,6 +1156,15 @@ async function cmdStatus(argv = []) {
         dsh: dshInstalled
           ? { installed: true, files: dshSessionFiles.length, detail: dshSessionsDir }
           : { installed: false },
+        "command-code": commandCodeInstalled
+          ? {
+              installed: true,
+              files: commandCodeSessionFiles.length,
+              detail: commandCodeProjectsDir,
+            }
+          : commandCodeDiscoveryError
+            ? { installed: false, error: commandCodeDiscoveryError }
+            : { installed: false },
         lmstudio: lmstudioInstalled
           ? {
               installed: true,
@@ -1005,19 +1175,19 @@ async function cmdStatus(argv = []) {
         unsloth: unslothInstalled
           ? { installed: true, detail: unslothDbPath }
           : { installed: false },
+        opensquilla: opensquillaInstalled
+          ? { installed: true, detail: opensquillaDbPaths.join(" | ") }
+          : { installed: false },
+        devin: devinInstalled
+          ? { installed: true, detail: devinDbPath }
+          : { installed: false },
         trae: traeInstalled
           ? {
               installed: true,
-              detail: traeStoragePath,
+              detail: traeDbPaths[0] || traeStoragePath,
+              usage_databases: traeDbPaths.length,
+              usage_key_source: process.env.TOKENTRACKER_TRAE_SQLCIPHER_KEY?.trim() ? "environment" : "application",
               ...(traeEntitlement ? { entitlement: traeEntitlement } : {}),
-            }
-          : { installed: false },
-        "trae-cn": traeCnInstalled
-          ? {
-              installed: true,
-              detail: traeCnStoragePath,
-              auth: traeCnAuthState,
-              usage_opt_in: traeCnUsageOptIn,
             }
           : { installed: false },
         grok_build: grokInstalled
@@ -1088,7 +1258,7 @@ async function cmdStatus(argv = []) {
         ? `- Kimi Code: passive reader (${kimiWireFiles.length + kimiCodeWireFiles.length} wire.jsonl file${(kimiWireFiles.length + kimiCodeWireFiles.length) !== 1 ? "s" : ""} found, directories: ${kimiActive.join(" | ") || "none"})`
         : null,
       kiroCliInstalled
-        ? `- Kiro CLI: passive reader (${kiroCliFileCount} session file${kiroCliFileCount !== 1 ? "s" : ""} found, SQLite ${kiroCliDbFound ? "found" : "not found"}, installs: ${kiroCliActive.join(" | ")}; tokens approximated from char lengths and merged under 'kiro')`
+        ? `- Kiro CLI: passive reader (${kiroCliFileCount} session file${kiroCliFileCount !== 1 ? "s" : ""} found, SQLite ${kiroCliDbFound ? "found" : "not found"}, installs: ${kiroCliActive.join(" | ")}; missing token counts use new-text estimates at ~4 chars/token, excluding re-sent history, system context and cache usage; model-rate costs are separate from Kiro credit charges; merged under 'kiro')`
         : null,
       kiroIdeInstalled
         ? `- Kiro IDE: passive reader (${kiroIdeActive.join(" | ")})`
@@ -1099,8 +1269,17 @@ async function cmdStatus(argv = []) {
       workbuddyInstalled
         ? `- WorkBuddy hooks: ${workbuddyHookConfigured ? "set" : "unset"} (${workbuddyFiles.length} session jsonl file${workbuddyFiles.length !== 1 ? "s" : ""} found, SQLite DB ${workbuddyDbExists ? "found" : "not found"})`
         : null,
+      workbuddyAiInstalled
+        ? `- WorkBuddy AI hooks: ${workbuddyAiHookConfigured ? "set" : "unset"} (${workbuddyAiFiles.length} session jsonl file${workbuddyAiFiles.length !== 1 ? "s" : ""} found, SQLite DB ${workbuddyAiDbExists ? "found" : "not found"})`
+        : null,
       ompInstalled || ompHookState.ompPresent
         ? `- oh-my-pi: passive reader (${ompFiles.length} session jsonl file${ompFiles.length !== 1 ? "s" : ""} found${ompHookState.configured ? ", notify extension: yes" : ", notify extension: no"})`
+        : null,
+      omoInstalled
+        ? `- OmO: passive reader (${omoFiles.length} session jsonl file${omoFiles.length !== 1 ? "s" : ""} found)`
+        : null,
+      minimaxCodeInstalled
+        ? `- MiniMax Code: passive reader (${minimaxCodeFiles.length} session jsonl file${minimaxCodeFiles.length !== 1 ? "s" : ""} found)`
         : null,
       piInstalled
         ? `- pi: passive reader (${piFiles.length} session jsonl file${piFiles.length !== 1 ? "s" : ""} found)`
@@ -1108,17 +1287,26 @@ async function cmdStatus(argv = []) {
       primeAgentInstalled
         ? `- Prime Agent: passive reader (${primeAgentFiles.length} session jsonl file${primeAgentFiles.length !== 1 ? "s" : ""} found)`
         : null,
+      deepaiCodeInstalled
+        ? `- DeepAI Code: passive reader (${deepaiCodeFiles.length} session jsonl file${deepaiCodeFiles.length !== 1 ? "s" : ""} found)`
+        : null,
       craftInstalled
         ? `- Craft Agents: passive reader (${craftFiles.length} session jsonl file${craftFiles.length !== 1 ? "s" : ""} found)`
         : null,
       reasonixInstalled
         ? `- Reasonix: passive reader (${reasonixFiles.length} telemetry file${reasonixFiles.length !== 1 ? "s" : ""} found)`
         : null,
+      museInstalled
+        ? `- Muse Code: passive reader (${museFiles.length} session jsonl file${museFiles.length !== 1 ? "s" : ""} found)`
+        : null,
       anythingllmInstalled
         ? `- AnythingLLM Desktop: passive reader (${anythingllmDbPath})`
         : null,
       kiloInstalled
         ? `- Kilo CLI: passive reader (${kiloDbPath})`
+        : null,
+      dumateInstalled
+        ? `- DuMate: passive reader (${dumateDbPath})`
         : null,
       mimoInstalled
         ? `- Mimo: passive reader (${mimoDbPath})`
@@ -1147,12 +1335,15 @@ async function cmdStatus(argv = []) {
       antigravityInstalled
         ? `- Antigravity: brain found (${antigravityActive.join(" | ")})`
         : null,
+      ...antigravityHostNotes.map((line) => `- Antigravity: ${line}`),
       (!geminiCliInstalled && !antigravityInstalled && geminiInstalledStatus)
         ? `- Gemini CLI / Antigravity: home found (${geminiActive.join(" | ")})`
         : null,
       codexInstalledStatus
         ? `- Codex CLI: sessions found (${codexActive.join(" | ")})`
         : null,
+      scanRootsLine,
+      codexRecordOnlyWarning ? `- ⚠ ${codexRecordOnlyWarning}` : null,
       acodeInstalled
         ? `- AStudio: sessions found (${acodeActive.join(" | ")})`
         : null,
@@ -1162,6 +1353,11 @@ async function cmdStatus(argv = []) {
       roocodeInstalled
         ? `- Roo Code (VS Code extension): passive reader (${roocodeTaskFiles.length} task${roocodeTaskFiles.length !== 1 ? "s" : ""} across ${new Set(roocodeTaskFiles.map((t) => t.ide)).size} IDE${new Set(roocodeTaskFiles.map((t) => t.ide)).size !== 1 ? "s" : ""})`
         : null,
+      clineInstalled
+        ? `- Cline: passive reader (${clineSessionFiles.length} transcript${clineSessionFiles.length !== 1 ? "s" : ""} in ${clineSessionsDirCount} sessions dir${clineSessionsDirCount !== 1 ? "s" : ""})${clineDiscoveryError ? `; discovery failed (${clineDiscoveryError})` : ""}`
+        : clineDiscoveryError
+          ? `- Cline: discovery failed (${clineDiscoveryError})`
+          : null,
       zedInstalled
         ? `- Zed Agent: passive reader (threads.db, all providers${
             zedThreadsCounted > 0
@@ -1178,29 +1374,30 @@ async function cmdStatus(argv = []) {
       dshInstalled
         ? `- DeepSeek Harness: passive reader (${dshSessionFiles.length} session${dshSessionFiles.length !== 1 ? "s" : ""} in ${dshSessionsDir})`
         : null,
+      commandCodeInstalled
+        ? `- Command Code: passive reader (${commandCodeSessionFiles.length} session${commandCodeSessionFiles.length !== 1 ? "s" : ""} in ${commandCodeProjectsDir})`
+        : commandCodeDiscoveryError
+          ? `- Command Code: discovery failed (${commandCodeDiscoveryError})`
+          : null,
       lmstudioInstalled
         ? `- LM Studio: passive reader (${lmstudioLogFiles.length} log${lmstudioLogFiles.length !== 1 ? "s" : ""} in ${path.join(lmstudioHome, "server-logs")})`
         : null,
       unslothInstalled
         ? `- Unsloth Studio: passive reader (${unslothDbPath})`
         : null,
+      opensquillaInstalled
+        ? "- OpenSquilla: passive reader (" + opensquillaDbPaths.join(" | ") + ")"
+        : null,
+      devinInstalled
+        ? `- Devin CLI: passive reader (${devinDbPath})`
+        : null,
       traeInstalled
-        // Deliberately NOT "passive reader": every other line with that wording
-        // means tokens are being counted. Trae encrypts its session transcripts
-        // (SQLCipher) and its plaintext summaries carry no token counts, so this
-        // provider contributes plan info and nothing else — say so, or users go
-        // looking for Trae usage in the dashboard that will never appear.
-        ? `- Trae SOLO: plan info only, no token usage (${traeStoragePath})`
+        ? traeDbPaths.length
+          ? `- TRAE: local usage reader, ${traeDbPaths.length} database(s) (shared application key; optional key override)`
+          : `- TRAE: plan info only, no local usage database found (${traeStoragePath})`
         : null,
       traeEntitlement
         ? `- Trae SOLO plan: ${formatTraeEntitlementLine(traeEntitlement)}`
-        : null,
-      traeCnInstalled
-        // Installed, signed in, and one env var away from usage data is the
-        // one actionable state on this line — mark it so it does not read
-        // like the ~30 neutral install lines around it (#492). Every other
-        // combination (opted in, or no readable auth to send) is neutral.
-        ? `- ${traeCnAuthState === "readable" && !traeCnUsageOptIn ? "⚠ " : ""}Trae SOLO CN: usage sync ${traeCnUsageOptIn ? "opted in" : `off (set ${TRAE_CN_USAGE_ENV}=1 to enable)`}, auth ${traeCnAuthState} (${traeCnStoragePath})`
         : null,
       ...(() => {
         if (!hermesInstalled) return [];
@@ -1375,11 +1572,17 @@ function renderLightTable(summary) {
     push(`Hook · ${name}`, state ? "set" : "unset");
   }
 
+  for (const root of summary.extra_scan_roots || []) {
+    const state = root.exists ? "" : (root.error ? ` (unreadable: ${root.error})` : " (missing)");
+    push(`Scan root · ${root.provider}`, `${root.origin}: ${root.path}${state}`);
+  }
+
   for (const [name, info] of Object.entries(summary.providers || {})) {
     const detail = [];
     if (typeof info.installed === "boolean") detail.push(info.installed ? "installed" : "not installed");
     if (typeof info.files === "number") detail.push(`${info.files} file${info.files !== 1 ? "s" : ""}`);
     if (info.detail) detail.push(info.detail);
+    if (info.error) detail.push(info.error);
     if (Array.isArray(info.wsl_distros) && info.wsl_distros.length) {
       detail.push(`WSL: ${info.wsl_distros.map((d) => `${d.name} (v${d.version ?? "?"})`).join(", ")}`);
     }

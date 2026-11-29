@@ -6,6 +6,11 @@ struct UsageSummaryFetchResult {
     let completedAt: Date
 }
 
+struct IslandUsageSnapshot {
+    let today: UsageSummaryResponse
+    let total: TokenTotals
+}
+
 actor APIClient {
     static let shared = APIClient()
     private static let usageLimitsRequestTimeout: TimeInterval = 25
@@ -23,7 +28,8 @@ actor APIClient {
     private init() {
         self.session = URLSession(configuration: LocalAPIConfiguration.makeSessionConfiguration())
 
-        let syncConfig = URLSessionConfiguration.default
+        // Same loopback target, so it needs the same system-proxy bypass.
+        let syncConfig = LocalAPIConfiguration.makeSessionConfiguration()
         syncConfig.timeoutIntervalForRequest = Self.localSyncResourceTimeout
         syncConfig.timeoutIntervalForResource = Self.localSyncResourceTimeout
         self.syncSession = URLSession(configuration: syncConfig)
@@ -34,6 +40,22 @@ actor APIClient {
     }
 
     // MARK: - Public API
+
+    func fetchLocalIslandUsage() async throws -> IslandUsageSnapshot {
+        let range = DateHelpers.rangeForPeriod(.total)
+        // Both requests use the same local day. The daily response also carries the rolling windows.
+        let today = try await fetchLocalSummary(from: range.to, to: range.to)
+        try Task.checkCancellation()
+        let total = try await fetchLocalSummary(from: range.from, to: range.to)
+        return IslandUsageSnapshot(today: today, total: total.totals)
+    }
+
+    private func fetchLocalSummary(from: String, to: String) async throws -> UsageSummaryResponse {
+        try await fetch("/functions/tokentracker-usage-summary", queryItems: withTimeZoneQueryItems([
+            URLQueryItem(name: "from", value: from),
+            URLQueryItem(name: "to", value: to)
+        ]))
+    }
 
 	func fetchSummary(from: String, to: String) async throws -> UsageSummaryResponse {
         try await fetchSummaryWithSource(from: from, to: to).summary
@@ -98,10 +120,21 @@ actor APIClient {
 		]))
 	}
 
-    func fetchUsageLimits() async throws -> UsageLimitsResponse {
-        try await fetch(
+    /// Local authentication enables explicitly configured custom credit gateways.
+    /// Devin also requires its selection flag; hidden providers skip upstream reads.
+    func fetchUsageLimits(devinEnabled: Bool = false, hiddenProviders: [String] = []) async throws -> UsageLimitsResponse {
+        var items: [URLQueryItem] = []
+        if devinEnabled {
+            items.append(URLQueryItem(name: "devin", value: "1"))
+        }
+        if !hiddenProviders.isEmpty {
+            items.append(URLQueryItem(name: "hidden", value: hiddenProviders.joined(separator: ",")))
+        }
+        return try await fetch(
             "/functions/tokentracker-usage-limits",
-            requestTimeout: Self.usageLimitsRequestTimeout
+            queryItems: items,
+            requestTimeout: Self.usageLimitsRequestTimeout,
+            requiresLocalAuth: true
         )
     }
 
@@ -152,12 +185,14 @@ actor APIClient {
     private func fetch<T: Decodable>(
         _ path: String,
         queryItems: [URLQueryItem] = [],
-        requestTimeout: TimeInterval? = nil
+        requestTimeout: TimeInterval? = nil,
+        requiresLocalAuth: Bool = false
     ) async throws -> T {
         let (data, _) = try await request(
             path,
             queryItems: queryItems,
-            requestTimeout: requestTimeout
+            requestTimeout: requestTimeout,
+            requiresLocalAuth: requiresLocalAuth
         )
         return try decoder.decode(T.self, from: data)
     }
@@ -165,7 +200,8 @@ actor APIClient {
     private func request(
         _ path: String,
         queryItems: [URLQueryItem] = [],
-        requestTimeout: TimeInterval? = nil
+        requestTimeout: TimeInterval? = nil,
+        requiresLocalAuth: Bool = false
     ) async throws -> (Data, HTTPURLResponse) {
         guard var components = URLComponents(string: baseURL + path) else {
             throw APIError.invalidURL
@@ -178,9 +214,14 @@ actor APIClient {
         }
         let data: Data
         let response: URLResponse
-        if let requestTimeout {
+        if requestTimeout != nil || requiresLocalAuth {
             var request = URLRequest(url: url)
-            request.timeoutInterval = requestTimeout
+            if let requestTimeout {
+                request.timeoutInterval = requestTimeout
+            }
+            if requiresLocalAuth {
+                request.setValue(try await fetchLocalAuthToken(), forHTTPHeaderField: "x-tokentracker-local-auth")
+            }
             (data, response) = try await session.data(for: request)
         } else {
             (data, response) = try await session.data(from: url)

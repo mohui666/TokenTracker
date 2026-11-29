@@ -1,30 +1,6 @@
 import { SHARE_CARD_HEIGHT, SHARE_CARD_WIDTH } from "./share-card-constants";
 // Note: SHARE_CARD_WIDTH/HEIGHT are kept as fallbacks; actual size is read from the node.
 
-const FONT_CSS_HREF =
-  "https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Inter+Tight:wght@400;500;600;700&family=IBM+Plex+Serif:ital,wght@0,400;0,500;0,600;1,400&family=IBM+Plex+Mono:wght@400;500&family=Space+Grotesk:wght@500;600;700&display=swap";
-
-let fontsInjected = false;
-
-function ensureShareFonts(): void {
-  if (typeof document === "undefined") return;
-  if (fontsInjected) return;
-  const existing = document.querySelector<HTMLLinkElement>(
-    'link[data-share-card-fonts="true"]',
-  );
-  if (existing) {
-    fontsInjected = true;
-    return;
-  }
-  const link = document.createElement("link");
-  link.rel = "stylesheet";
-  link.href = FONT_CSS_HREF;
-  link.dataset.shareCardFonts = "true";
-  link.crossOrigin = "anonymous";
-  document.head.appendChild(link);
-  fontsInjected = true;
-}
-
 async function waitForFonts(): Promise<void> {
   if (typeof document === "undefined") return;
   const fontSet = (document as any).fonts;
@@ -45,7 +21,6 @@ export async function captureShareCard(
   options: CaptureOptions = {},
 ): Promise<Blob | null> {
   if (typeof window === "undefined" || !node) return null;
-  ensureShareFonts();
   await waitForFonts();
   // Give the browser one frame so the newly mounted card paints fully.
   await new Promise((resolve) => requestAnimationFrame(() => resolve(null)));

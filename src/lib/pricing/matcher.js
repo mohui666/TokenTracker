@@ -47,7 +47,10 @@ function normalizeAntigravityModel(model) {
   }
 
   if (/^gemini-3\.\d+-flash-lite/.test(lower)) return "gemini-2.5-flash-lite";
-  if (/^gemini-3\.\d+-flash/.test(lower)) return "gemini-2.5-flash";
+  // Gemini 3.x Flash models have their own published list rates (3.5 Flash
+  // and 3.6/3.7/3.8 Flash are curated so cloud edge stays in parity).
+  // Remapping the whole family to gemini-2.5-flash under-counted
+  // API-equivalent cost (#1063).
   if (/^gemini-3\.\d+-pro/.test(lower)) return "gemini-2.5-pro";
   if (/^claude-(sonnet|opus|haiku)-4\.\d+/.test(lower)) {
     return lower.replace(/^claude-(sonnet|opus|haiku)-4\.(\d+)/, "claude-$1-4-$2");
@@ -101,8 +104,8 @@ function normalizeClaudeModel(model) {
     .replace(/^-+|-+$/g, "")
     .replace(/-{2,}/g, "-");
 
-  if (/^claude-(sonnet|opus|haiku)-\d+\.\d+/.test(m)) {
-    return m.replace(/^(claude-(?:sonnet|opus|haiku)-\d+)\.(\d+)/, "$1-$2");
+  if (/^claude-(sonnet|opus|haiku|fable|mythos)-\d+\.\d+/.test(m)) {
+    return m.replace(/^(claude-(?:sonnet|opus|haiku|fable|mythos)-\d+)\.(\d+)/, "$1-$2");
   }
   if (/^(sonnet|opus|haiku)-\d+[.-]\d+/.test(m)) {
     return m
@@ -122,7 +125,9 @@ function normalizeClaudeModel(model) {
 
 // Cursor decorates model ids with reasoning effort and sometimes places the
 // Claude version before the tier. Normalize those lookup-only aliases while
-// preserving Grok 4.5's distinct Fast SKU (its rate is not the base rate).
+// preserving Cursor Grok Fast SKUs (4.5/4.6/4.7 Fast rates are not the base
+// rates). Gemini 4 Argon effort suffixes (-high/-medium/-low/-minimal) are
+// stripped with the shared decorations set below.
 function normalizeCursorModel(model) {
   if (!model || typeof model !== "string") return model;
   let m = model
@@ -134,7 +139,22 @@ function normalizeCursorModel(model) {
     .replace(/-{2,}/g, "-");
   const parts = m.split("-");
   const isFast = parts.includes("fast");
+  // Preserve delivery SKUs before any family normalization/exact base lookup.
+  if (parts.includes("batch") || parts.includes("flex")) return m;
 
+  if (/^gemini-4[.-](argon|carbon|hydrogen|neon)(?:-(minimal|low|medium|high|xhigh))?$/.test(m)) {
+    return m.replace(/^gemini-4\./, "gemini-4-").replace(/-(minimal|low|medium|high|xhigh)$/, "");
+  }
+  if (/^muse-wonder-1[.-]0(?:-(minimal|low|medium|high|xhigh|extra-high|max))?$/.test(m)) {
+    return "muse-wonder-1.0";
+  }
+
+  if (/^(?:cursor-)?grok-4[.-]7(?:-|$)/.test(m)) {
+    return isFast ? "cursor-grok-4.7-fast" : "cursor-grok-4.7";
+  }
+  if (/^(?:cursor-)?grok-4[.-]6(?:-|$)/.test(m)) {
+    return isFast ? "cursor-grok-4.6-fast" : "cursor-grok-4.6";
+  }
   if (/^(?:cursor-)?grok-4[.-]5(?:-|$)/.test(m)) {
     return isFast ? "cursor-grok-4.5-fast" : "cursor-grok-4.5";
   }
@@ -142,8 +162,8 @@ function normalizeCursorModel(model) {
   // `fast` can be a separately priced SKU (for example composer-2-fast and
   // claude-opus-5-fast). Preserve it for the exact lookups below; when it is
   // merely a decoration, lookupPricing's later suffix-strip still falls back
-  // to the base LiteLLM model.
-  const decorations = new Set(["thinking", "xhigh", "high", "medium", "low"]);
+  // to the base LiteLLM model. Gemini Argon uses "minimal" as an effort level.
+  const decorations = new Set(["thinking", "xhigh", "high", "medium", "low", "minimal"]);
   m = parts.filter((part) => !decorations.has(part)).join("-");
   if (m.startsWith("claude-")) return normalizeClaudeModel(m);
   return m;
@@ -223,6 +243,20 @@ function buildDotRestoredModel(model) {
   return restored === lower ? "" : restored;
 }
 
+function hasDeliveryTier(model) {
+  return typeof model === "string" && /(?:^|[-/:_\s.(])(?:batch|flex)(?:$|[-/:_\s.)])/i.test(model);
+}
+
+// Keep Batch/Flex tokens, including parenthetical labels, so a later family
+// remap cannot inherit a standard synchronous rate.
+function deliveryPreservingForm(model) {
+  return model.trim().toLowerCase()
+    .replace(/\(([^)]*)\)/g, (_, inner) => (/\b(?:batch|flex)\b/i.test(inner) ? `-${inner}-` : " "))
+    .replace(/[^a-z0-9./]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .replace(/-{2,}/g, "-");
+}
+
 function lookupExactCaseInsensitive(table, model) {
   if (!table || !model) return null;
   if (table[model]) return table[model];
@@ -238,9 +272,42 @@ function lookupContainedExactCaseInsensitive(table, model) {
   const lower = model.toLowerCase();
   const keys = Object.keys(table).sort((a, b) => b.length - a.length);
   for (const key of keys) {
-    if (lower.includes(key.toLowerCase())) return table[key];
+    const start = lower.indexOf(key.toLowerCase());
+    if (start < 0) continue;
+    // A model generation must not match a later numeric version (Opus 5.5
+    // is a separate SKU from Opus 5). Dated and provider suffixes still work.
+    const suffix = lower.slice(start + key.length);
+    if (/^[.\d]/.test(suffix)) continue;
+    // Alternate SKU markers (preview/next/exp/fast/…) must not inherit the
+    // base exact rate, including when they follow a date snapshot
+    // (`qwen3.8-max-2026-09-02-preview`, `qwen3-8-max-0902-preview`).
+    // `-fast` is a separate 2x SKU for Fable/Mythos/Opus, not a dated or
+    // provider suffix. Without this, a longer provider-qualified base key
+    // (`anthropic/claude-mythos-5.2`) wins contained matching over the
+    // bare `claude-mythos-5.2-fast` exact key because it is longer, and
+    // `anthropic/claude-mythos-5-2-fast` is billed at the standard rate.
+    // Plain dated (-0902 / -YYYY-MM-DD) and provider-qualified suffixes still match.
+    if (/(?:^|-)(?:preview|next|exp|experimental|beta|alpha|fast|healthcare)(?:-|$)/.test(suffix)) continue;
+    return table[key];
   }
   return null;
+}
+
+// Relays may prepend multiple path segments. The nearest explicit vendor,
+// not the first router segment, identifies a provider-sensitive alias.
+const MODEL_VENDORS = new Set(["openai", "anthropic", "xai", "google", "gemini", "deepseek", "mistral", "cohere", "meta", "qwen", "moonshot", "xiaomi", "zai"]);
+const MODEL_ROUTERS = new Set(["openrouter", "litellm", "bedrock", "vertex_ai", "azure"]);
+function canonicalModelProvider(model) {
+  if (/^claude-/.test(model)) return "anthropic";
+  if (/^grok-(?!bot-)/.test(model)) return "xai";
+  if (/^(?:gpt-|o[1-9](?:-|$))/.test(model)) return "openai";
+  if (/^gemini-/.test(model)) return "google";
+  return null;
+}
+function explicitModelProvider(model) {
+  const prefixes = model.toLowerCase().split("/").slice(0, -1);
+  return prefixes.findLast((part) => MODEL_VENDORS.has(part))
+    || (prefixes.length && !MODEL_ROUTERS.has(prefixes.at(-1)) ? prefixes.at(-1) : null);
 }
 
 function lookupPricing(model, { curated, litellm, source } = {}) {
@@ -249,17 +316,36 @@ function lookupPricing(model, { curated, litellm, source } = {}) {
   }
   const normalize =
     typeof source === "string" ? SOURCE_MODEL_NORMALIZERS[source.toLowerCase()] : null;
-  const lookupModel = normalize ? normalize(model) : model;
+  const rawHasDelivery = hasDeliveryTier(model);
+  let lookupModel = normalize ? normalize(model) : model;
+  // Source family maps must not erase a delivery SKU into a priced base model.
+  // Exact curated/LiteLLM keys still win below on this preserved identity.
+  if (rawHasDelivery && !hasDeliveryTier(lookupModel)) lookupModel = deliveryPreservingForm(model);
   const lower = lookupModel.toLowerCase();
   const dotForm = buildDotRestoredModel(lookupModel);
 
   // 0. CURATED source exact. Source-specific prices apply only to their source,
   // preventing collisions with public prices for same-named models from other CLIs.
   const sourceKey = typeof source === "string" ? source.toLowerCase() : "";
+  if (sourceKey === "workbuddy-ai" && lower.trim() === "auto") {
+    return { hit: false, source: "miss", value: null };
+  }
+  if (sourceKey === "cline" && lower.endsWith(":free")) {
+    return {
+      hit: true,
+      source: "curated:cline-free-suffix",
+      value: { input: 0, output: 0, cache_read: 0, cache_write: 0 },
+    };
+  }
   // AStudio does not disclose its routed model. Stop before generic aliases
   // and fuzzy matching can turn an unresolved router into a priced model.
   if (sourceKey === "acode" && (lower === "auto" || lower.endsWith("-auto"))) {
     return { hit: false, source: "miss", value: null };
+  }
+  // Opaque subscription product IDs are not public xAI SKUs, even if an
+  // upstream catalog later guesses an alias.
+  if (sourceKey === "cursor" && /^grok-bot-/.test(lower.trim())) {
+    return { hit: false, source: "cursor_subscription", value: null };
   }
   const sourceExact = curated.source_exact?.[sourceKey];
   if (sourceExact) {
@@ -269,7 +355,8 @@ function lookupPricing(model, { curated, litellm, source } = {}) {
     }
   }
 
-  // 1. CURATED exact
+  // 1. CURATED exact (before family regex aliases so a distinct dated exact
+  // entry cannot be overridden by the shared-SKU regex).
   if (curated.exact && curated.exact[lookupModel]) {
     return { hit: true, source: "curated:exact", value: curated.exact[lookupModel] };
   }
@@ -277,18 +364,174 @@ function lookupPricing(model, { curated, litellm, source } = {}) {
   if (curatedDotExact) {
     return { hit: true, source: "curated:exact-dot", value: curatedDotExact };
   }
-  const curatedDotContainedExact = lookupContainedExactCaseInsensitive(curated.exact, dotForm);
-  if (curatedDotContainedExact) {
-    return { hit: true, source: "curated:exact-dot", value: curatedDotContainedExact };
+
+  // Qwen Flash's provider-qualified and dated IDs share the reference SKU.
+  // Keep the boundary strict: Flash-Next and Max have independent prices.
+  if (/(?:^|\/)qwen3[.-]8-flash(?:-\d{4}-\d{2}-\d{2})?$/.test(lower.trim()) && curated.exact?.["qwen3.8-flash"]) {
+    return { hit: true, source: "curated:exact", value: curated.exact["qwen3.8-flash"] };
+  }
+  // Qwen Max (dated -0902 and ISO snapshot -YYYY-MM-DD) share Singapore International SKU.
+  // Keep the boundary strict vs Flash / Flash-Next / -preview (issue #744).
+  if (/(?:^|\/)qwen3[.-]8-max(?:-0902|-\d{4}-\d{2}-\d{2})?$/.test(lower.trim()) && curated.exact?.["qwen3.8-max"]) {
+    return { hit: true, source: "curated:exact", value: curated.exact["qwen3.8-max"] };
+  }
+  // Official API id qwen4-max, plus provider-qualified / dated snapshots of
+  // that exact SKU. -plus, -flash and any other qwen4-* suffix must not
+  // inherit the Max API rate. After official retirement at 10:00 on
+  // 2026-11-25 (UTC+8), the exact id qwen4-max-preview remains callable and
+  // is billed at the standard qwen4-max rate; dated preview snapshots are
+  // not documented and stay unpriced.
+  if (/(?:^|\/)qwen4-max(?:-\d{4}-\d{2}-\d{2})?$/.test(lower.trim()) && curated.exact?.["qwen4-max"]) {
+    return { hit: true, source: "curated:exact", value: curated.exact["qwen4-max"] };
+  }
+  const rawLower = String(model).toLowerCase();
+  // Unsloth marks local/custom routes as unpriced via a sentinel lookupModel.
+  // Delivery-preserving remaps can replace that sentinel, so also honor the
+  // raw namespace. A raw-id preview match must not undo Cline gateway zeros
+  // or Batch/Flex delivery exclusions that run later in this function.
+  const unpricedByNormalizer =
+    lookupModel === "__tokentracker_unpriced_unsloth_model__" ||
+    (sourceKey === "unsloth" && (rawLower.startsWith("local/") || rawLower.startsWith("unpriced/")));
+  const clineGateway =
+    sourceKey === "cline" &&
+    (/(?:^|\/)cline-(?:free|pass)\//.test(rawLower) ||
+      /(?:^|[^a-z0-9])cline-(?:free|pass)[-/]/.test(lower) ||
+      /(?:^|[^a-z0-9])cline-(?:free|pass)[-/]/.test(rawLower));
+  const deliverySku =
+    rawHasDelivery ||
+    /(?:^|[-/:_])(?:batch|flex)(?:$|[-/:_])/.test(lower) ||
+    /(?:^|[-/:_])(?:batch|flex)(?:$|[-/:_])/.test(rawLower);
+  if (
+    curated.exact?.["qwen4-max-preview"] &&
+    !unpricedByNormalizer &&
+    !clineGateway &&
+    !deliverySku &&
+    (/(?:^|[\/._-])qwen4-max-preview$/.test(lower.trim()) ||
+      /(?:^|[\/._-])qwen4-max-preview$/.test(rawLower.trim()))
+  ) {
+    return { hit: true, source: "curated:exact", value: curated.exact["qwen4-max-preview"] };
+  }
+  // The official retirement statement covers the callable id qwen4-max-preview
+  // only. A later contained exact match would otherwise treat dated snapshots
+  // such as qwen4-max-preview-2026-11-11 as provider/date suffixes of that key.
+  // Cursor and Antigravity flatten provider slashes to hyphens, so also treat
+  // hyphen/dot/underscore as a provider boundary and check the raw id before
+  // normalization.
+  if (
+    /(?:^|[\/._-])qwen4-max-preview-/.test(lower) ||
+    /(?:^|[\/._-])qwen4-max-preview-/.test(rawLower)
+  ) {
+    return { hit: false, source: "unverified-preview-snapshot", value: null };
   }
 
-  // 2. LiteLLM exact
+  // 2. LiteLLM exact (preserve a fully-qualified exact rate before normalization).
+  if (litellm && litellm[model]) return { hit: true, source: "litellm:exact", value: litellm[model] };
   if (litellm && litellm[lookupModel]) {
     return { hit: true, source: "litellm:exact", value: litellm[lookupModel] };
+  }
+  const bareModel = lower.split("/").at(-1);
+  if (model.includes("/") && explicitModelProvider(model) === canonicalModelProvider(bareModel) && canonicalModelProvider(bareModel) && litellm?.[bareModel]) {
+    return { hit: true, source: "litellm:canonical-provider", value: litellm[bareModel] };
   }
   const litellmDotExact = lookupExactCaseInsensitive(litellm, dotForm);
   if (litellmDotExact) {
     return { hit: true, source: "litellm:exact-dot", value: litellmDotExact };
+  }
+
+  // Batch/Flex are separate delivery SKUs: absent an exact published/curated
+  // entry, never price them through a standard-rate suffix/fuzzy alias.
+  if (rawHasDelivery || /(?:^|[-/:_])(?:batch|flex)(?:$|[-/:_])/.test(lower)) {
+    return { hit: false, source: "unverified-delivery-tier", value: null };
+  }
+
+  // Free gateway SKUs carry a `-free` suffix on the paid model id
+  // (`deepseek-v4.1-flash-free`, `minimax-m2.5-free`, Muse `*-contributor-free`).
+  // Runs AFTER curated/LiteLLM exact so an explicit paid exact entry still wins,
+  // and BEFORE alias/fuzzy/base-name matchers so `foo-free` cannot inherit `foo`
+  // list rates. OpenCode Zen established the convention; other sources reuse it
+  // when they emit the same suffix (issue #744).
+  if (lower.endsWith("-free")) {
+    return {
+      hit: true,
+      source: sourceKey === "opencode" ? "curated:opencode-free-suffix" : "curated:free-suffix",
+      value: { input: 0, output: 0, cache_read: 0, cache_write: 0 },
+    };
+  }
+
+  // Floating Fable aliases (`claude-fable-latest` and every provider's
+  // `…/claude-fable-latest`) retarget on each release. Checked 2026-11-10: the
+  // Anthropic model overview and the Fable 5.2 pages do not document the alias,
+  // so nothing pins it to 5.2. Stop here, after exact lookups, so the
+  // fable-5.2 fuzzy needles and the broad fable matcher cannot price it, but
+  // an explicit exact entry added later still wins. Re-check on the next
+  // Fable release before pointing it anywhere.
+  if (/(?:^|\/)claude-fable-latest(?:$|[^a-z0-9])/.test(lower)) {
+    return { hit: false, source: "miss", value: null };
+  }
+
+  // Floating Mythos aliases (`claude-mythos-latest`) and the preview SKU
+  // (`claude-mythos-preview`) are not pinned to a versioned list rate.
+  // Checked 2026-11-18: official Mythos 5 / 5.1 / 5.2 overviews and the
+  // Anthropic pricing page document the versioned ids, not a -latest
+  // alias, and publish no pay-as-you-go price for the preview id. Stop
+  // here so version-bounded mythos fuzzy needles cannot price them.
+  if (/(?:^|\/)claude-mythos-(?:latest|preview)(?:$|[^a-z0-9])/.test(lower)) {
+    return { hit: false, source: "miss", value: null };
+  }
+
+  // Kimi Code K2.8 Preview aliases must not inherit fuzzy `kimi` → kimi-k2.5 rates (#766).
+  // Parser stores bare `k2.8`; raw `kimicoding` / `kimi-k2.8` / `kimicoding/k2.8` may still
+  // appear in lookups. `kimi-for-coding` keeps its curated exact entry (resolved above).
+  // Stay unpriced until an official per-token public rate exists.
+  if (
+    /(?:^|\/)(?:kimicoding(?:\/k2\.8)?|kimi-k2\.8|k2\.8)(?:-|\.|$)/.test(lower.trim()) ||
+    lower.trim() === "kimicoding"
+  ) {
+    return { hit: false, source: "miss", value: null };
+  }
+
+  // Gemini 4's Cyber Permissive SKU and future variants must not inherit
+  // the cheaper introductory Standard rate through contained-key matching.
+  // Also match after a flattened provider prefix (google/gemini-4-neon-lite -> google-gemini-4-neon-lite).
+  const gemini4 = lower.trim().match(/(?:^|[^a-z0-9])gemini-4[.-](carbon|hydrogen|neon)(.*)$/);
+  if (gemini4) {
+    if (!/^(?:-(?:minimal|low|medium|high|xhigh))?$/.test(gemini4[2])) {
+      return { hit: false, source: "miss", value: null };
+    }
+    // Official Neon Standard aliases, including provider-qualified ids, share
+    // the exact list rate. Carbon/hydrogen already had this miss-on-unknown
+    // guard; this run only adds Neon positive resolution so existing lookups
+    // stay unchanged.
+    if (gemini4[1] === "neon" && curated.exact && curated.exact["gemini-4-neon"]) {
+      // Cline free/pass gateways bill at zero; do not apply the Standard API
+      // rate after a flattened or slash-qualified prefix.
+      const raw = model.toLowerCase();
+      if (/(?:^|\/)cline-(?:free|pass)\//.test(raw) || /(?:^|[^a-z0-9])cline-(?:free|pass)[-/]/.test(lower)) {
+        return {
+          hit: true,
+          source: "curated:cline-gateway",
+          value: curated.exact["cline-gateway-models"] || { input: 0, output: 0, cache_read: 0, cache_write: 0 },
+        };
+      }
+      return { hit: true, source: "curated:gemini-4-neon", value: curated.exact["gemini-4-neon"] };
+    }
+  }
+  // General Astra/Sol and the specialist Astra Law / Healthcare configs have confirmed rates. Do not let
+  // unknown SKUs/snapshots inherit their rates via contained/fuzzy matching.
+  // Explicit curated/LiteLLM exact prices above remain authoritative.
+  const gpt62 = (dotForm || lower).trim().match(/gpt-6\.2(?:-(.*))?$/);
+  if (gpt62) {
+    if (lower.includes("cline-free/") || lower.includes("cline-pass/")) {
+      return { hit: true, source: "curated:cline-gateway", value: curated.exact["cline-gateway-models"] };
+    }
+    const known = /^(astra-law|astra-healthcare|sol-healthcare|astra|sol)(?:-?(?:low|medium|high|xhigh|max)(?:-fast)?|-fast)?$/.exec(gpt62[1] || "");
+    const value = known && curated.exact?.[`gpt-6.2-${known[1]}`];
+    return value ? { hit: true, source: "curated:gpt-6.2", value }
+      : { hit: false, source: "miss", value: null };
+  }
+  const curatedDotContainedExact = lookupContainedExactCaseInsensitive(curated.exact, dotForm);
+  if (curatedDotContainedExact) {
+    return { hit: true, source: "curated:exact-dot", value: curatedDotContainedExact };
   }
 
   // 3. CURATED alias (literal mapping like "auto" -> "composer-1")
@@ -312,10 +555,38 @@ function lookupPricing(model, { curated, litellm, source } = {}) {
       if (!match || !ref) continue;
       const needle = match.toLowerCase();
       if (!curated.exact[ref]) continue;
-      if (lower.includes(needle)) {
+      // Fable 5.2 and Mythos family needles are version-bounded. A plain
+      // substring lets the dot-restored form of a dated Fable/Mythos 5 id
+      // through: claude-fable-5-20250901 becomes claude-fable-5.20250901,
+      // which contains "fable-5.2". fable-5-20 / mythos-5-20 contain the
+      // hyphenated 5-2 needle the same way. The minor must end the id or
+      // be followed by a non-digit, so -20261109 and -20 stay off the 5.2
+      // rate. The bare mythos-5 needle also needs a tighter end class so
+      // mythos-5-1 / mythos-5.2 / mythos-5-20 cannot inherit Mythos 5 rates.
+      const bounded = /^fable-5[.-]2(?:-fast)?$/.test(needle) || /^mythos-5(?:[.-][12](?:-fast)?)?$/.test(needle)
+        ? new RegExp(`${needle.replaceAll(".", "\\.")}${needle === "mythos-5" ? "(?:$|[^0-9.-])" : "(?:$|[^0-9])"}`)
+        : null;
+      const matches = (value) => {
+        if (!(bounded ? bounded.test(value) : value.includes(needle))) return false;
+        // Official Healthcare configurations are separate SKUs (cache write
+        // unpublished; no Ultrafast). Do not let general Astra/Sol fuzzy
+        // needles inherit into *-healthcare ids.
+        if (/(?:^|[-/])healthcare(?:-|$)/.test(value) && !/healthcare/.test(needle) && !/healthcare/.test(ref)) {
+          return false;
+        }
+        return true;
+      };
+      if (matches(lower)) {
         return { hit: true, source: "curated:fuzzy", value: curated.exact[ref] };
       }
-      if (dotForm && dotForm.includes(needle)) {
+      if (dotForm && matches(dotForm)) {
+        return { hit: true, source: "curated:fuzzy", value: curated.exact[ref] };
+      }
+      // Display names ("Claude Fable 5.2", "Mythos 5.2 Fast") only reach this
+      // scan when no source normalizer ran. Fold spaces for the pinned
+      // version-bounded needles only — a general fold would price unrelated
+      // display names.
+      if (bounded && bounded.test(lower.replace(/[^a-z0-9.]+/g, "-"))) {
         return { hit: true, source: "curated:fuzzy", value: curated.exact[ref] };
       }
     }
@@ -329,35 +600,59 @@ function lookupPricing(model, { curated, litellm, source } = {}) {
     }
   }
 
-  // 5b. LiteLLM provider-prefix strip. Queue rows store the bare model name
-  // (e.g. "mimo-v2.5-pro"), but LiteLLM keys are provider-qualified (e.g.
-  // "openrouter/xiaomi/mimo-v2.5-pro"), so the exact lookups above miss. Match
-  // any key whose path suffix equals the bare model. When several providers
-  // expose the same model, pick the lexicographically smallest key so the
-  // resolved price is deterministic and independent of JSON ordering. Runs
-  // AFTER curated alias/fuzzy so e.g. Cursor's "auto" still resolves to
-  // composer-1 rather than a LiteLLM "*/auto" entry.
+  // Provider aliases are safe only when the actual provider disambiguates, or
+  // all candidate rates agree. A CLI/router name is not a model vendor.
   if (litellm) {
-    const suffix = "/" + lower;
-    let best = null;
-    for (const key of Object.keys(litellm)) {
-      if (key.length > suffix.length && key.toLowerCase().endsWith(suffix)) {
-        if (best === null || key < best) best = key;
+    const provider = explicitModelProvider(model) || ({ grok: "xai", codex: "openai", claude: "anthropic" })[sourceKey];
+    const suffix = "/" + lower.split("/").at(-1);
+    let candidates = Object.keys(litellm).filter((key) =>
+      key.length > suffix.length && key.toLowerCase().endsWith(suffix));
+    if (provider) candidates = candidates.filter((key) => explicitModelProvider(key) === provider);
+    if (candidates.length) {
+      const fields = ["input", "output", "cache_read", "cache_write"];
+      const signature = (key) => JSON.stringify(fields.map((field) => litellm[key][field] ?? null));
+      if (new Set(candidates.map(signature)).size > 1) {
+        return { hit: false, source: "ambiguous", value: null };
       }
+      candidates.sort();
+      return { hit: true, source: "litellm:prefix-strip", value: litellm[candidates[0]] };
     }
-    if (best) return { hit: true, source: "litellm:prefix-strip", value: litellm[best] };
+    // A known provider must not fall through to a different vendor/reseller.
+    if (provider && Object.keys(litellm).some((key) => key.toLowerCase().endsWith(suffix))) {
+      return { hit: false, source: "provider-mismatch", value: null };
+    }
   }
 
   // 6. LiteLLM reverse substring (longest-key first)
   if (litellm) {
     const sorted = getSortedKeys(litellm);
+    const matches = [];
     for (const key of sorted) {
       const keyLower = key.toLowerCase();
+      const provider = explicitModelProvider(model) || ({ grok: "xai", codex: "openai", claude: "anthropic" })[sourceKey];
+      const keyProvider = explicitModelProvider(key) || canonicalModelProvider(keyLower);
+      if (provider && keyProvider && keyProvider !== provider) continue;
+      // Official Healthcare configurations are separate SKUs (cache write
+      // unpublished; no Ultrafast). Do not let general LiteLLM keys inherit
+      // into *-healthcare ids, matching the curated fuzzy exclusion above.
+      if (
+        (/(?:^|[-/])healthcare(?:-|$)/.test(lower) ||
+          (dotForm && /(?:^|[-/])healthcare(?:-|$)/.test(dotForm))) &&
+        !/healthcare/.test(keyLower)
+      ) {
+        continue;
+      }
       // Only accept if model is a superset of key (model contains key), to
       // avoid e.g. "gpt-5" matching "gpt-5-pro" in the wrong direction.
       if (lower.includes(keyLower) || (dotForm && dotForm.includes(keyLower))) {
-        return { hit: true, source: "litellm:fuzzy", value: litellm[key] };
+        matches.push(key);
       }
+    }
+    const best = matches.filter((key) => key.length === matches[0]?.length);
+    if (best.length) {
+      const rates = (key) => JSON.stringify(["input", "output", "cache_read", "cache_write"].map((field) => litellm[key][field] ?? null));
+      if (new Set(best.map(rates)).size > 1) return { hit: false, source: "ambiguous", value: null };
+      return { hit: true, source: "litellm:fuzzy", value: litellm[best.sort()[0]] };
     }
   }
 

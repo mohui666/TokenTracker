@@ -4,6 +4,7 @@ shared.unit.percent,shared,*,*,unit_percent,"%",,active
 shared.unit.thousand_abbrev,shared,*,*,unit_thousand_abbrev,"K",,active
 shared.unit.million_abbrev,shared,*,*,unit_million_abbrev,"M",,active
 shared.unit.billion_abbrev,shared,*,*,unit_billion_abbrev,"B",,active
+shared.unit.trillion_abbrev,shared,*,*,unit_trillion_abbrev,"T",,active
 shared.data_source,shared,*,*,label,"Data source: {{source}}",,active
 shared.error.prefix,shared,*,*,label,"Error: {{error}}",,active
 shared.status.unsynced,shared,*,*,status,"—",,active
@@ -121,6 +122,11 @@ dashboard.projects.detail.source_conv,ui,DataDetails,ProjectDetailModal,source_c
 dashboard.widgets.title,dashboard,DashboardPage,WidgetOnboardingCard,title,"Desktop Widgets",,active
 dashboard.widgets.hint,dashboard,DashboardPage,WidgetOnboardingCard,hint,"Right-click your desktop → Edit Widgets → search ""TokenTracker""",,active
 dashboard.widgets.dismiss_aria,dashboard,DashboardPage,WidgetOnboardingCard,dismiss_aria,"Dismiss widget intro",,active
+dashboard.linux_topbar.title,dashboard,DashboardPage,LinuxTopBarCard,title,"Track usage in your top bar",,active
+dashboard.linux_topbar.hint,dashboard,DashboardPage,LinuxTopBarCard,hint,"On GNOME, the TokenTracker extension puts today's tokens and spend next to Clawd in the top bar, with a dropdown for limits and trends.",,active
+dashboard.linux_topbar.setup,dashboard,DashboardPage,LinuxTopBarCard,setup,"Set up",,active
+dashboard.linux_topbar.dismiss_aria,dashboard,DashboardPage,LinuxTopBarCard,dismiss_aria,"Dismiss top bar tip",,active
+dashboard.linux_topbar.preview_readout,dashboard,DashboardPage,LinuxTopBarCard,preview_readout,"8.2M · $12.40",Illustrative figures,active
 widgets.page.title,dashboard,WidgetsPage,WidgetsPage,title,"Menu Bar & Widgets",,active
 widgets.cta.open_gallery,dashboard,WidgetsPage,WidgetsPage,cta_open_gallery,"Open Widget Gallery",,active
 widgets.cta.download,dashboard,WidgetsPage,WidgetsPage,cta_download,"Download Mac App",,active
@@ -306,6 +312,11 @@ dashboard.island.enable,ui,DashboardPage,IslandOnboardingCard,island_enable,"Tur
 dashboard.island.settings_link,ui,DashboardPage,IslandOnboardingCard,island_settings,"View in Settings",,active
 dashboard.island.enabled_toast,ui,DashboardPage,IslandOnboardingCard,island_toast,"Dynamic Island is on — look up at the notch",,active
 dashboard.island.dismiss_aria,ui,DashboardPage,IslandOnboardingCard,island_dismiss,"Dismiss Dynamic Island tip",,active
+dashboard.linux_pet.title,ui,DashboardPage,LinuxPetCard,linux_pet_title,"Meet your desktop pet",,active
+dashboard.linux_pet.hint,ui,DashboardPage,LinuxPetCard,linux_pet_hint,"A small companion on your desktop — hover it for today's tokens, spend and limits, and drag it anywhere.",,active
+dashboard.linux_pet.show,ui,DashboardPage,LinuxPetCard,linux_pet_show,"Show pet",,active
+dashboard.linux_pet.settings_link,ui,DashboardPage,LinuxPetCard,linux_pet_settings,"Pet settings",,active
+dashboard.linux_pet.dismiss_aria,ui,DashboardPage,LinuxPetCard,linux_pet_dismiss,"Dismiss desktop pet tip",,active
 settings.labs.qpd.label,ui,SettingsPage,LabsSection,qpd_label,"Analyze PR cost-efficiency",,active
 settings.labs.qpd.hint,ui,SettingsPage,LabsSection,qpd_hint,"Analyze average delivery costs and effective Tokens per model from merged PRs and AI-attributed commits.",,active
 settings.labs.qpd.aria,ui,SettingsPage,LabsSection,qpd_aria,"Toggle PR cost-efficiency analysis",,active
@@ -344,6 +355,10 @@ settings.appearance.token_unit.label,ui,SettingsPage,SettingsPage,token_unit_lab
 settings.appearance.token_unit.hint,ui,SettingsPage,SettingsPage,token_unit_hint,"Compact numbers use K/M/B or Wan/Yi units. Full numbers ignore units.",,active
 settings.appearance.token_unit.english,ui,SettingsPage,SettingsPage,token_unit_english,"K/M/B",,active
 settings.appearance.token_unit.chinese,ui,SettingsPage,SettingsPage,token_unit_chinese,"Wan/Yi",,active
+settings.appearance.token_grouping.label,ui,SettingsPage,SettingsPage,token_grouping_label,"Number grouping",,active
+settings.appearance.token_grouping.hint,ui,SettingsPage,SettingsPage,token_grouping_hint,"Exact numbers use 3-digit or Chinese 4-digit grouping. Compact tooltips follow this setting.",,active
+settings.appearance.token_grouping.thousand,ui,SettingsPage,SettingsPage,token_grouping_thousand,"3-digit",,active
+settings.appearance.token_grouping.wan,ui,SettingsPage,SettingsPage,token_grouping_wan,"4-digit",,active
 settings.appearance.currency.opt.usd,ui,SettingsPage,SettingsPage,currency_opt_usd,"USD ($)",,active
 settings.appearance.currency.opt.eur,ui,SettingsPage,SettingsPage,currency_opt_eur,"EUR (€)",,active
 settings.appearance.currency.opt.gbp,ui,SettingsPage,SettingsPage,currency_opt_gbp,"GBP (£)",,active
@@ -380,6 +395,8 @@ settings.menubar.appearanceHint,ui,SettingsPage,MenuBarSection,mb_appearance_hin
 settings.menubar.appearanceLink,ui,SettingsPage,MenuBarSection,mb_appearance_link,"Open",,active
 settings.menubar.launchAtLogin,ui,SettingsPage,SettingsPage,mb_login,"Launch at login",,active
 settings.menubar.launchAtLoginHint,ui,SettingsPage,SettingsPage,mb_login_hint,"Start TokenTrackerBar automatically when you sign in to macOS.",,active
+settings.menubar.silentStart,ui,SettingsPage,SettingsPage,mb_silent_start,"Silent Start",,active
+settings.menubar.silentStartHint,ui,SettingsPage,SettingsPage,mb_silent_start_hint,"Stay in the menu bar/tray on next launch — no dashboard or pet.",,active
 settings.menubar.syncNow,ui,SettingsPage,SettingsPage,mb_sync_now,"Sync now",,active
 settings.menubar.syncNowHint,ui,SettingsPage,SettingsPage,mb_sync_now_hint,"Trigger an immediate parse and upload of local AI tool logs.",,active
 settings.menubar.syncing,ui,SettingsPage,SettingsPage,mb_syncing,"Syncing…",,active
@@ -482,6 +499,19 @@ usage.overview.percent_below_threshold,ui,DashboardPage,UsageOverview,percent_be
 usage.overview.expand,ui,DashboardPage,UsageOverview,expand,"expand",,active
 usage.overview.collapse,ui,DashboardPage,UsageOverview,collapse,"collapse",,active
 usage.overview.model_count,ui,DashboardPage,UsageOverview,model_count,"{{count}} models",,active
+usage.overview.request_count,ui,DashboardPage,UsageOverview,request_count,"{{count}} requests",,active
+usage.overview.tier_standard,ui,DashboardPage,UsageOverview,tier_standard,"Standard",,active
+usage.overview.tier_fast,ui,DashboardPage,UsageOverview,tier_fast,"Fast",,active
+usage.overview.tier_ultrafast,ui,DashboardPage,UsageOverview,tier_ultrafast,"Ultrafast",,active
+usage.overview.tier_rate_label,ui,DashboardPage,UsageOverview,tier_rate_label,"{{label}} ({{rate}}×)",,active
+usage.overview.request_only_item,ui,DashboardPage,UsageOverview,request_only_item,"{{label}} · {{count}} requests",,active
+usage.overview.request_only_note,ui,DashboardPage,UsageOverview,request_only_note,"Active without token data: {{items}}. Per-model detail in All models.",,active
+usage.overview.scope_account,ui,DashboardPage,UsageOverview,scope_account,"Account-wide",,active
+usage.overview.scope_account_tip,ui,DashboardPage,UsageOverview,scope_account_tip,"Totals from every device synced to your account, not just this machine.",,active
+usage.overview.scope_local,ui,DashboardPage,UsageOverview,scope_local,"This device",,active
+usage.overview.scope_local_tip,ui,DashboardPage,UsageOverview,scope_local_tip,"Showing this machine only. Cloud sync keeps running in the background — switching does not pause uploads.",,active
+usage.overview.scope_switch_aria,ui,DashboardPage,UsageOverview,scope_switch_aria,"Data scope",,active
+usage.overview.request_only_separator,ui,DashboardPage,UsageOverview,request_only_separator,", ",,active
 usage.overview.model_details_aria,ui,DashboardPage,UsageOverview,model_details_aria,"{{provider}} model details",,active
 usage.overview.all_tools,ui,DashboardPage,UsageOverview,all_tools,"All",,active
 usage.overview.all_models,ui,DashboardPage,UsageOverview,all_models,"All models",,active
@@ -489,8 +519,10 @@ usage.overview.all_models_note,ui,DashboardPage,UsageOverview,all_models_note,"M
 usage.overview.all_tools_card_aria,ui,DashboardPage,UsageOverview,all_tools_card_aria,"All tools: {{tokens}} tokens, {{cost}}, {{count}} models. Show combined model ranking",,active
 usage.overview.cache_hit_rate_label,ui,DashboardPage,UsageOverview,cache_hit_rate_label,"Cache hit rate",,active
 usage.overview.cache_hit_rate_detail,ui,DashboardPage,UsageOverview,cache_hit_rate_detail,"{{reused}} reused / {{input}} input",,active
-usage.overview.antigravity_notice_title,ui,DashboardPage,UsageOverview,antigravity_notice_title,"Estimated tokens",,active
-usage.overview.antigravity_notice_body,ui,DashboardPage,UsageOverview,antigravity_notice_body,"Antigravity transcripts don't record real usage numbers. These counts are estimated from text length (~4 chars/token) and don't reflect Gemini's prompt-cache discount, so treat them as an upper bound, not a billing figure.",,active
+usage.overview.antigravity_notice_title,ui,DashboardPage,UsageOverview,antigravity_notice_title,"Token details",,active
+usage.overview.antigravity_notice_body,ui,DashboardPage,UsageOverview,antigravity_notice_body,"Exact token usage and prompt-cache hits are parsed from Antigravity session metadata when available. Fallback transcripts without metadata are estimated from text length (~4 chars/token).",,active
+usage.overview.devin_notice_title,ui,DashboardPage,UsageOverview,devin_notice_title,"Cost not estimated",,active
+usage.overview.devin_notice_body,ui,DashboardPage,UsageOverview,devin_notice_body,"Devin reports real local token counts, but swe-2, swe-2-high and compactor have no pricing data in this build, so they are excluded from dollar estimates. A $0 figure does not mean the usage was free.",,active
 usage.overview.week_cross_month_hint,ui,DashboardPage,UsageOverview,week_cross_month_hint,"This week spans two calendar months, so its total is not directly comparable with a single month's usage",,active
 limits.panel.title,ui,LimitsPage,UsageLimitsPanel,title,"Usage Limits",,active
 limits.panel.mode_separator,ui,LimitsPage,UsageLimitsPanel,title_separator," · ",,active
@@ -523,6 +555,13 @@ limits.label.grok_month,ui,LimitsPage,UsageLimitsPanel,grok_month,"Month",,activ
 limits.label.grok_week,ui,LimitsPage,UsageLimitsPanel,grok_week,"Weekly",,active
 limits.label.grok_day,ui,LimitsPage,UsageLimitsPanel,grok_day,"Daily",,active
 limits.label.grok_ondemand,ui,LimitsPage,UsageLimitsPanel,grok_ondemand,"On-demand",,active
+limits.label.grok_build,ui,LimitsPage,UsageLimitsPanel,grok_build,"Grok Build",,active
+limits.label.grok_bot,ui,LimitsPage,UsageLimitsPanel,grok_bot,"Grok Bot",,active
+limits.label.grok_chat,ui,LimitsPage,UsageLimitsPanel,grok_chat,"Chat",,active
+limits.label.grok_imagine,ui,LimitsPage,UsageLimitsPanel,grok_imagine,"Imagine",,active
+limits.label.grok_voice,ui,LimitsPage,UsageLimitsPanel,grok_voice,"Voice",,active
+limits.label.grok_cursor,ui,LimitsPage,UsageLimitsPanel,grok_cursor,"Cursor",,active
+limits.grok.shares_are_used,ui,LimitsPage,UsageLimitsPanel,shares_are_used,"Product shares are portions of the amount used.",,active
 limits.provider.claude,ui,LimitsPage,UsageLimitsPanel,provider_claude,"Claude",,active
 limits.provider.codex,ui,LimitsPage,UsageLimitsPanel,provider_codex,"Codex",,active
 limits.provider.cursor,ui,LimitsPage,UsageLimitsPanel,provider_cursor,"Cursor",,active
@@ -534,8 +573,15 @@ limits.provider.copilot,ui,LimitsPage,UsageLimitsPanel,provider_copilot,"GitHub 
 limits.provider.antigravity,ui,LimitsPage,UsageLimitsPanel,provider_antigravity,"Antigravity",,active
 limits.provider.zcode,ui,LimitsPage,UsageLimitsPanel,provider_zcode,"ZCode",,active
 provider.display.omp,ui,*,ProviderDisplay,omp,"oh-my-pi",,active
+provider.display.pi,ui,*,ProviderDisplay,pi,"Pi",,active
+provider.display.omo,ui,*,ProviderDisplay,omo,"OmO",,active
+provider.display.minimax_code,ui,*,ProviderDisplay,minimax_code,"MiniMax Code",,active
+provider.display.command_code,ui,*,ProviderDisplay,command_code,"Command Code",,active
+provider.display.deepai,ui,*,ProviderDisplay,deepai,"DeepAI Code",,active
 provider.display.deepseek_harness,ui,*,ProviderDisplay,deepseek_harness,"DeepSeek Harness",,active
+provider.display.trae,ui,*,ProviderDisplay,trae,"TRAE",,active
 provider.display.trae_work_cn,ui,*,ProviderDisplay,trae_work_cn,"TRAE Work CN",,active
+provider.display.cline,ui,*,ProviderDisplay,cline,"Cline",,active
 limits.label.zcode_glm52,ui,LimitsPage,UsageLimitsPanel,zcode_glm52,"GLM-5.2",,active
 limits.label.zcode_glm5t,ui,LimitsPage,UsageLimitsPanel,zcode_glm5t,"GLM-5-Turbo",,active
 limits.label.zcode_5h,ui,LimitsPage,UsageLimitsPanel,zcode_5h,"5h",,active
@@ -773,10 +819,17 @@ skills.toast.bulk_removed,ui,SkillsPage,SkillsPage,toast_bulk_removed,"Removed {
 skills.toast.synced_one,ui,SkillsPage,SkillsPage,toast_synced_one,"Synced {{name}} to {{agent}}.",,active
 skills.toast.unsynced_one,ui,SkillsPage,SkillsPage,toast_unsynced_one,"Unsynced {{name}} from {{agent}}.",,active
 skills.toast.updated,ui,SkillsPage,SkillsPage,toast_updated,"Updated {{name}}.",,active
+skills.toast.updated_many,ui,SkillsPage,SkillsPage,toast_updated_many,"Updated {{count}} skills.",,active
+skills.toast.updated_partial,ui,SkillsPage,SkillsPage,toast_updated_partial,"Updated {{count}} of {{total}} skills. {{failed}} failed.",,active
+skills.toast.updated_none,ui,SkillsPage,SkillsPage,toast_updated_none,"All skills are already up to date.",,active
 skills.confirm.bulk_remove_title,ui,SkillsPage,SkillsPage,confirm_bulk_remove_title,"Remove {{count}} skills?",,active
 skills.confirm.bulk_remove_desc,ui,SkillsPage,SkillsPage,confirm_bulk_remove_desc,"This unsyncs each skill from every agent and deletes its local copy.",,active
+skills.confirm.update_all_title,ui,SkillsPage,SkillsPage,confirm_update_all_title,"Update {{count}} skills?",,active
+skills.confirm.update_all_desc,ui,SkillsPage,SkillsPage,confirm_update_all_desc,"Each skill is re-downloaded from its source repository, replacing the local copy.",,active
 skills.update.available,ui,SkillsPage,SkillDetailPanel,update_available,"A newer version is available upstream.",,active
 skills.update.action,ui,SkillsPage,SkillDetailPanel,update_action,"Update",,active
+skills.update.all_action,ui,SkillsPage,SkillsPage,update_all_action,"Update all ({{count}})",,active
+skills.update.rate_limited,ui,SkillsPage,SkillsPage,update_rate_limited,"GitHub rate limit reached after {{count}} updates. Try again in an hour.",,active
 skills.usage.section_title,ui,SkillsPage,SkillDetailPanel,usage_section_title,"Activity",,active
 skills.usage.invocations,ui,SkillsPage,SkillDetailPanel,usage_invocations,"Invocations",,active
 skills.usage.cost,ui,SkillsPage,SkillDetailPanel,usage_cost,"Est. cost",,active
@@ -815,6 +868,7 @@ limits.label.opencode_go_weekly,ui,LimitsPage,UsageLimitsPanel,opencode_go_weekl
 limits.label.opencode_go_monthly,ui,LimitsPage,UsageLimitsPanel,opencode_go_monthly,"Monthly",,active
 limits.provider.qoder,ui,LimitsPage,UsageLimitsPanel,provider_qoder,"Qoder",,active
 limits.label.qoder_credits,ui,LimitsPage,UsageLimitsPanel,qoder_credits,"Credits",,active
+limits.label.qoder_addon_credits,ui,LimitsPage,UsageLimitsPanel,qoder_addon_credits,"Add-on Credits",,active
 limits.label.qoder_ultimate,ui,LimitsPage,UsageLimitsPanel,qoder_ultimate,"Ultimate Free Calls",,active
 limits.provider.qoder_cn,ui,LimitsPage,UsageLimitsPanel,provider_qoder_cn,"Qoder CN",,active
 limits.label.qoder_cn_credits,ui,LimitsPage,UsageLimitsPanel,qoder_cn_credits,"Credits",,active
@@ -826,10 +880,16 @@ limits.opencodeGo.setupHint.subtitle,ui,LimitsPage,UsageLimitsPanel,opencode_go_
 limits.opencodeGo.setupHint.step1,ui,LimitsPage,UsageLimitsPanel,opencode_go_hint_step1,"Sign in at opencode.ai and subscribe to Go.",,active
 limits.opencodeGo.setupHint.cta,ui,LimitsPage,UsageLimitsPanel,opencode_go_hint_cta,"Open opencode.ai",,active
 limits.opencodeGo.setupHint.step2,ui,LimitsPage,UsageLimitsPanel,opencode_go_hint_step2,"Create and copy an API key in the console.",,active
-limits.opencodeGo.setupHint.step3,ui,LimitsPage,UsageLimitsPanel,opencode_go_hint_step3,"Run this command, paste your API key (input stays invisible), then restart TokenTracker:",,active
-limits.opencodeGo.setupHint.note_app,ui,LimitsPage,UsageLimitsPanel,opencode_go_hint_note_app,"macOS app: use the launchctl setenv line, then reopen the app.",,active
-limits.opencodeGo.setupHint.copy,ui,LimitsPage,UsageLimitsPanel,opencode_go_hint_copy,"Copy",,active
-limits.opencodeGo.setupHint.copied,ui,LimitsPage,UsageLimitsPanel,opencode_go_hint_copied,"Copied",,active
+limits.opencodeGo.setupHint.step3,ui,LimitsPage,UsageLimitsPanel,opencode_go_hint_step3,"Paste your API key below. TokenTracker stores it on this device and uses it only to read your Go usage.",,active
+limits.apiKey.placeholder,ui,LimitsPage,UsageLimitsPanel,api_key_placeholder,"Paste API key",,active
+limits.apiKey.save,ui,LimitsPage,UsageLimitsPanel,api_key_save,"Save key",,active
+limits.apiKey.saving,ui,LimitsPage,UsageLimitsPanel,api_key_saving,"Saving...",,active
+limits.apiKey.saved,ui,LimitsPage,UsageLimitsPanel,api_key_saved,"Saved",,active
+limits.apiKey.save_failed,ui,LimitsPage,UsageLimitsPanel,api_key_save_failed,"Could not save the key. Check the key and try again.",,active
+limits.apiKey.local_note,ui,LimitsPage,UsageLimitsPanel,api_key_local_note,"Stored only on this device (owner-only permissions). TokenTracker sends it only to the provider's usage API.",,active
+limits.apiKey.env_note,ui,LimitsPage,UsageLimitsPanel,api_key_env_note,"Using {{env}} from the environment. Save a key here so you can stop exporting it globally.",,active
+limits.apiKey.env_unset_command,ui,LimitsPage,UsageLimitsPanel,api_key_env_unset_command,"launchctl unsetenv {{env}}",,active
+limits.apiKey.env_unset_note,ui,LimitsPage,UsageLimitsPanel,api_key_env_unset_note,"Then reopen TokenTracker.",,active
 settings.menubar.updates.checking,ui,SettingsPage,NativeAppFooter,updates_checking,"Checking...","正在检测...",active
 settings.menubar.updates.upToDate,ui,SettingsPage,NativeAppFooter,updates_uptodate,"You are up to date!","已是最新版本",active
 settings.menubar.updates.failed,ui,SettingsPage,NativeAppFooter,updates_failed,"Failed to check for updates. Please try again.","检查更新失败，请重试",active
@@ -955,6 +1015,7 @@ sessions.card.model,dashboard,DashboardPage,SessionInsightsCard,model,"Model",,a
 sessions.card.edit_session_value,dashboard,DashboardPage,SessionInsightsCard,edit_session_value,"{{edits}} / {{sessions}}",,active
 sessions.card.edit_turn_count,dashboard,DashboardPage,SessionInsightsCard,edit_turn_count,"{{count}} edit turns",,active
 sessions.card.tokens_edit,dashboard,DashboardPage,SessionInsightsCard,tokens_edit,"Tokens / edit",,active
+sessions.card.scroll,dashboard,DashboardPage,SessionInsightsCard,aria_label,"Scroll session efficiency columns horizontally",,active
 sessions.card.sample,dashboard,DashboardPage,SessionInsightsCard,sample,"{{sessions}} sessions · {{edits}} edit turns",,active
 sessions.card.methodology_label,dashboard,DashboardPage,SessionInsightsCard,methodology_label,"How measured",,active
 sessions.card.methodology,dashboard,DashboardPage,SessionInsightsCard,methodology,"Edit = a user turn containing an observed edit tool. First-pass = exactly one edit turn with no repeated request.",,active
@@ -963,11 +1024,8 @@ sessions.card.context_tooltip,dashboard,DashboardPage,SessionInsightsCard,contex
 sessions.card.privacy,dashboard,DashboardPage,SessionInsightsCard,privacy,"Local metadata only. Prompt, response, command output, and diff contents are never retained.",,active
 sessions.card.subagents,dashboard,DashboardPage,SessionInsightsCard,subagents,"Subagent dispatches",,active
 sessions.card.subagent_item,dashboard,DashboardPage,SessionInsightsCard,subagent_item,"{{name}} · {{calls}}",,active
-sessions.page.subtitle,ui,SessionsPage,SessionsPage,subtitle,"Browse your local Claude Code, Codex, and Grok sessions and copy a resume command in one click.",,active
 sessions.page.refresh,ui,SessionsPage,SessionsPage,refresh,"Refresh sessions",,active
-sessions.filter.source_all,ui,SessionsPage,SessionsPage,filter_source_all,"All",,active
 sessions.filter.source_aria,ui,SessionsPage,SessionsPage,filter_source_aria,"Filter by session source",,active
-sessions.filter.range_all,ui,SessionsPage,SessionsPage,filter_range_all,"All",,active
 sessions.filter.range_aria,ui,SessionsPage,SessionsPage,filter_range_aria,"Filter by date range",,active
 sessions.filter.range_7d,ui,SessionsPage,SessionsPage,filter_range_7d,"7d",,active
 sessions.filter.range_30d,ui,SessionsPage,SessionsPage,filter_range_30d,"30d",,active
@@ -986,11 +1044,9 @@ sessions.col.cost,ui,SessionsPage,SessionsPage,col_cost,"Cost",,active
 sessions.col.edits,ui,SessionsPage,SessionsPage,col_edits,"Edits",,active
 sessions.badge.first_pass,ui,SessionsPage,SessionsPage,badge_first_pass,"First-pass",,active
 sessions.badge.reported_cost,ui,SessionsPage,SessionsPage,badge_reported_cost,"Reported cost",,active
-sessions.badge.reported_usage,ui,SessionsPage,SessionsPage,badge_reported_usage,"Reported usage",,active
 sessions.badge.partial_usage,ui,SessionsPage,SessionsPage,badge_partial_usage,"Partial usage",,active
 sessions.badge.partial_cost,ui,SessionsPage,SessionsPage,badge_partial_cost,"Partial cost","Tokens are fully observed but at least one model in the session has no public rate.",active
 sessions.cost.partial_title,ui,SessionsPage,SessionsPage,cost_partial_title,"Lower bound - some models in this session have no public rate, so their tokens cost $0 here.","Tooltip on the greater-or-equal cost marker.",active
-sessions.grok.token_breakdown,ui,SessionsPage,SessionsPage,grok_token_breakdown,"Input {{input}} · Cache read {{cacheRead}} · Cache write {{cacheWrite}} · Output {{output}} · Reasoning {{reasoning}}",,active
 sessions.grok.runtime_breakdown,ui,SessionsPage,SessionsPage,grok_runtime_breakdown,"Model calls {{calls}} · API {{seconds}}s · Tools {{tools}} · Errors {{errors}}",,active
 sessions.grok.context_breakdown,ui,SessionsPage,SessionsPage,grok_context_breakdown,"Context {{used}} / {{window}} ({{percent}}%)",,active
 sessions.badge.subagent,ui,SessionsPage,SessionRow,badge_subagent,"Subagent",,active
@@ -1005,13 +1061,12 @@ sessions.duration.minutes,ui,SessionsPage,SessionsPage,duration_minutes,"{{minut
 sessions.duration.hours,ui,SessionsPage,SessionsPage,duration_hours,"{{hours}}h {{minutes}}m",,active
 sessions.project.unknown,ui,SessionsPage,SessionsPage,project_unknown,"Untitled session",,active
 sessions.model.unknown,ui,SessionsPage,SessionsPage,model_unknown,"Unknown model",,active
-sessions.resume.copy,ui,SessionsPage,SessionsPage,resume_copy,"Copy command",,active
 sessions.resume.copy_aria,ui,SessionsPage,SessionsPage,resume_copy_aria,"Copy resume command: {{command}}",,active
 sessions.resume.copied,ui,SessionsPage,SessionsPage,resume_copied,"Resume command copied",,active
 sessions.resume.copy_failed,ui,SessionsPage,SessionsPage,resume_copy_failed,"Could not copy command",,active
 sessions.resume.unavailable,ui,SessionsPage,SessionsPage,resume_unavailable,"Resume command unavailable",,active
 sessions.empty.title,ui,SessionsPage,SessionsPage,empty_title,"No sessions yet",,active
-sessions.empty.body,ui,SessionsPage,SessionsPage,empty_body,"Run Claude Code, Codex, or Grok on this machine and your sessions will show up here.",,active
+sessions.empty.body,ui,SessionsPage,SessionsPage,empty_body,"Run Claude Code, Codex, OpenCode, Grok, or ZCode on this machine and your sessions will show up here.",,active
 sessions.empty.filtered_title,ui,SessionsPage,SessionsPage,empty_filtered_title,"No matching sessions",,active
 sessions.empty.filtered_body,ui,SessionsPage,SessionsPage,empty_filtered_body,"Try a different search, or widen the date range.",,active
 sessions.col.turns,ui,SessionsPage,SessionsPage,col_turns,"Turns",,active
@@ -1114,6 +1169,12 @@ subscriptions.form.provider_required,ui,LimitsPage,SubscriptionSettingsCard,form
 subscriptions.form.provider_taken,ui,LimitsPage,SubscriptionSettingsCard,form_provider_taken,"This tool already has a subscription. Edit the existing record instead.",,active
 subscriptions.form.provider_taken_suffix,ui,LimitsPage,SubscriptionSettingsCard,form_provider_taken_suffix,"(already subscribed)",,active
 limits.page.openSubscriptions,ui,LimitsPage,LimitsPage,open_subscriptions,"Subscriptions",,active
+limits.page.refresh,ui,LimitsPage,LimitsPage,refresh,"Refresh limits",,active
+limits.page.refresh_loading,ui,LimitsPage,LimitsPage,refresh_loading,"Refreshing limits…",,active
+limits.page.refreshed_at,ui,LimitsPage,LimitsPage,refreshed_at,"Limits updated {{time}}",,active
+limits.page.refresh_failed,ui,LimitsPage,LimitsPage,refresh_failed,"Couldn't refresh limits.",,active
+limits.page.refresh_partial,ui,LimitsPage,LimitsPage,refresh_partial,"Limits refreshed {{time}}, but some data still comes from cache or failed to update.",,active
+limits.page.refresh_stale,ui,LimitsPage,LimitsPage,refresh_stale,"Refresh finished, but every provider still reports cached or failed data.",,active
 limits.provider.ark_coding_plan,ui,LimitsPage,UsageLimitsPanel,provider_ark_coding_plan,"Ark Coding Plan",,active
 limits.label.ark_coding_plan_5h,ui,LimitsPage,UsageLimitsPanel,ark_coding_plan_5h,"5h",,active
 limits.label.ark_coding_plan_weekly,ui,LimitsPage,UsageLimitsPanel,ark_coding_plan_weekly,"Weekly",,active
@@ -1152,18 +1213,261 @@ limits.label.command_code_weekly,ui,LimitsPage,UsageLimitsPanel,command_code_wee
 limits.commandCode.setupHint.title,ui,LimitsPage,UsageLimitsPanel,command_code_hint_title,"Connect Command Code",,active
 limits.commandCode.setupHint.subtitle,ui,LimitsPage,UsageLimitsPanel,command_code_hint_subtitle,"Reads your subscription usage from the official Command Code API with the same login as the cmd CLI.",,active
 limits.commandCode.setupHint.step1,ui,LimitsPage,UsageLimitsPanel,command_code_hint_step1,"Option 1 — sign in with the Command Code CLI (recommended): run the login command below. TokenTracker reuses that login with no restart.",,active
-limits.commandCode.setupHint.step2,ui,LimitsPage,UsageLimitsPanel,command_code_hint_step2,"Option 2 — use an API key instead: run this command, paste your key (input stays invisible), then restart TokenTracker:",,active
-limits.commandCode.setupHint.copy,ui,LimitsPage,UsageLimitsPanel,command_code_hint_copy,"Copy",,active
-limits.commandCode.setupHint.copied,ui,LimitsPage,UsageLimitsPanel,command_code_hint_copied,"Copied",,active
-limits.commandCode.setupHint.note_app,ui,LimitsPage,UsageLimitsPanel,command_code_hint_note_app,"macOS app: use the launchctl setenv line, then reopen the app.",,active
+limits.commandCode.setupHint.step2,ui,LimitsPage,UsageLimitsPanel,command_code_hint_step2,"Or save an API key here — TokenTracker uses it only for usage requests.",,active
 limits.commandCode.setupHint.snippet_login,ui,LimitsPage,UsageLimitsPanel,command_code_hint_snippet_login,"cmd login",,active
-limits.commandCode.setupHint.snippet_read,ui,LimitsPage,UsageLimitsPanel,command_code_hint_snippet_read,"read -r -s COMMAND_CODE_API_KEY",,active
-limits.commandCode.setupHint.snippet_export,ui,LimitsPage,UsageLimitsPanel,command_code_hint_snippet_export,"export COMMAND_CODE_API_KEY",,active
-limits.commandCode.setupHint.snippet_setenv,ui,LimitsPage,UsageLimitsPanel,command_code_hint_snippet_setenv,"launchctl setenv COMMAND_CODE_API_KEY ""$COMMAND_CODE_API_KEY""",,active
 limits.commandCode.setupHint.snippet_login_windows,ui,LimitsPage,UsageLimitsPanel,command_code_hint_snippet_login_windows,"cmdc auth login",,active
-limits.commandCode.setupHint.snippet_env_windows,ui,LimitsPage,UsageLimitsPanel,command_code_hint_snippet_env_windows,"$token = Read-Host -AsSecureString\n$env:COMMAND_CODE_API_KEY = [System.Net.NetworkCredential]::new('', $token).Password\n[Environment]::SetEnvironmentVariable('COMMAND_CODE_API_KEY', $env:COMMAND_CODE_API_KEY, 'User')",,active
-limits.commandCode.setupHint.note_windows,ui,LimitsPage,UsageLimitsPanel,command_code_hint_note_windows,"Windows: run in PowerShell, then restart TokenTracker.",,active
-limits.commandCode.setupHint.note_linux,ui,LimitsPage,UsageLimitsPanel,command_code_hint_note_linux,"Linux: start TokenTracker from this terminal to inherit the environment variable.",,active
-landing.discovery.tracked_usage,landing,LandingPage,index.html,tracked_usage,"Token Tracker tracks input, output, cached, and cache-creation tokens per model, project, and time window. It also detects usage limits for 14 providers, including Claude, Codex, Cursor, Gemini, Antigravity, Qoder, Qoder CN, and Command Code.",Build-time static discovery copy,active
-landing.discovery.limits_summary,landing,LandingPage,index.html,limits_summary,"live quota and subscription status for 14 providers, with last-good caching for local providers such as Antigravity and Qoder.",Build-time static discovery copy,active
-landing.discovery.faq_usage,landing,LandingPage,index.html,faq_usage,"Input, output, cached, and cache-creation tokens per model, project, and time window. It also surfaces usage limits for 14 providers, including Claude, Codex, Cursor, Gemini, Antigravity, Qoder, Qoder CN, and Command Code.",Build-time static discovery copy,active
+landing.discovery.tracked_usage,landing,LandingPage,index.html,tracked_usage,"Token Tracker tracks input, output, cached, and cache-creation tokens per model, project, and time window. It also detects usage limits for 18 providers, including Claude, Codex, Cursor, Gemini, Antigravity, Qoder, Qoder CN, Command Code, Devin, and WorkBuddy.",Build-time static discovery copy,active
+landing.discovery.limits_summary,landing,LandingPage,index.html,limits_summary,"live quota and subscription status for 18 providers, with last-good caching for local providers such as Antigravity and Qoder.",Build-time static discovery copy,active
+landing.discovery.faq_usage,landing,LandingPage,index.html,faq_usage,"Input, output, cached, and cache-creation tokens per model, project, and time window. It also surfaces usage limits for 18 providers, including Claude, Codex, Cursor, Gemini, Antigravity, Qoder, Qoder CN, Command Code, Devin, and WorkBuddy.",Build-time static discovery copy,active
+limits.provider.devin,ui,LimitsPage,UsageLimitsPanel,provider_devin,"Devin",,active
+limits.provider.workbuddy,ui,LimitsPage,UsageLimitsPanel,provider_workbuddy,"WorkBuddy",,active
+limits.provider.workbuddy_ai,ui,LimitsPage,UsageLimitsPanel,provider_workbuddy_ai,"WorkBuddy AI",,active
+limits.label.workbuddy_plan,ui,LimitsPage,UsageLimitsPanel,workbuddy_plan,"Plan",,active
+limits.label.workbuddy_addon,ui,LimitsPage,UsageLimitsPanel,workbuddy_addon,Add-on Credits,,active
+limits.deepseek.balance_label,ui,LimitsPage,UsageLimitsPanel,deepseek_balance_label,"Balance ({{currency}})",,active
+limits.deepseek.granted_detail,ui,LimitsPage,UsageLimitsPanel,deepseek_granted_detail,"incl. grant {{amount}}",,active
+limits.deepseek.unavailable,ui,LimitsPage,UsageLimitsPanel,deepseek_unavailable,"DeepSeek reports this account as unavailable — the balance may be exhausted or the account under review.",,active
+limits.deepseek.setupHint.title,ui,LimitsPage,UsageLimitsPanel,deepseek_hint_title,"Connect DeepSeek",,active
+limits.deepseek.setupHint.subtitle,ui,LimitsPage,UsageLimitsPanel,deepseek_hint_subtitle,"DeepSeek is pay-as-you-go: TokenTracker shows the prepaid balance from the official API — there are no usage windows.",,active
+limits.deepseek.setupHint.step1,ui,LimitsPage,UsageLimitsPanel,deepseek_hint_step1,"Create an API key in the DeepSeek platform console.",,active
+limits.deepseek.setupHint.cta,ui,LimitsPage,UsageLimitsPanel,deepseek_hint_cta,"Open platform.deepseek.com",,active
+limits.deepseek.setupHint.step2,ui,LimitsPage,UsageLimitsPanel,deepseek_hint_step2,"Paste the API key (it starts with sk-). TokenTracker uses it only for balance requests.",,active
+limits.provider.deepseek,ui,LimitsPage,UsageLimitsPanel,provider_deepseek,"DeepSeek",,active
+limits.label.devin_daily,ui,LimitsPage,UsageLimitsPanel,devin_daily,"Daily",,active
+limits.label.devin_weekly,ui,LimitsPage,UsageLimitsPanel,devin_weekly,"Weekly",,active
+limits.devin.setupHint.title,ui,LimitsPage,UsageLimitsPanel,devin_hint_title,"Connect Devin",,active
+limits.devin.setupHint.subtitle,ui,LimitsPage,UsageLimitsPanel,devin_hint_subtitle,"Reads your Devin subscription quota with the Devin CLI's saved sign-in on this machine.",,active
+limits.devin.setupHint.step1,ui,LimitsPage,UsageLimitsPanel,devin_hint_step1,"Install the Devin CLI and sign in with the command below — TokenTracker picks it up with no restart.",,active
+limits.devin.setupHint.note,ui,LimitsPage,UsageLimitsPanel,devin_hint_note,"Refresh this page after signing in. TokenTracker sends the saved session token only to Devin's official quota endpoint.",,active
+limits.devin.setupHint.snippet_login,ui,LimitsPage,UsageLimitsPanel,devin_hint_snippet_login,"devin auth login",,active
+quota.title,ui,QuotaWidget,QuotaWidget,title,"Limits",,active
+quota.remaining,ui,QuotaWidget,QuotaWidget,remaining,"Remaining",,active
+quota.stale,ui,QuotaWidget,QuotaWidget,stale,"Update delayed",,active
+quota.runout,ui,QuotaWidget,QuotaWidget,runout,"May run out before reset at this pace",,active
+quota.drag,ui,QuotaWidget,QuotaWidget,drag,"Drag to move",,active
+quota.choose,ui,QuotaWidget,QuotaWidget,choose,"Choose limits",,active
+quota.collapse,ui,QuotaWidget,QuotaWidget,collapse,"Collapse",,active
+quota.expand,ui,QuotaWidget,QuotaWidget,expand,"Expand limits",,active
+quota.empty,ui,QuotaWidget,QuotaWidget,empty,"Connect a provider in the dashboard",,active
+quota.loading,ui,QuotaWidget,QuotaWidget,loading,"Loading limits…",,active
+quota.awaiting,ui,QuotaWidget,QuotaWidget,awaiting,"Waiting for updated limits",,active
+quota.resets,ui,QuotaWidget,QuotaWidget,resets,"Resets {{time}}",,active
+quota.no_reset,ui,QuotaWidget,QuotaWidget,no_reset,"Reset time unavailable",,active
+quota.unavailable,ui,QuotaWidget,QuotaWidget,unavailable,"Selected limits are unavailable",,active
+quota.dashboard,ui,QuotaWidget,QuotaWidget,dashboard,"Open dashboard",,active
+quota.pick_two,ui,QuotaWidget,QuotaWidget,pick_two,"Choose up to two windows",,active
+quota.percent,ui,QuotaWidget,QuotaWidget,percent,"%",,active
+quota.reset_in,ui,QuotaWidget,QuotaWidget,reset_in,"Resets in {{time}}",,active
+quota.close,ui,QuotaWidget,QuotaWidget,close,"Close widget",,active
+quota.close_hint,ui,QuotaWidget,QuotaWidget,close_hint,"Close widget; reopen from the tray menu",,active
+provider.display.workbuddy_ai,shared,*,*,name,"WorkBuddy AI",,active
+
+trend.monitor.pin_hint,dashboard,DashboardPage,TrendMonitor,hint,"Click a bar to pin and scroll details",,active
+trend.monitor.sessions,dashboard,DashboardPage,TrendMonitor,link,View related sessions,,active
+trend.monitor.model_sessions,dashboard,DashboardPage,TrendMonitor,link,View sessions for {{model}},,active
+instance.configuration.invalid,cloud,*,Cloud,text,"This instance connection is not configured safely. The operator must provide a valid backend URL and that instance's public anon key, then reload and sign in.",,active
+instance.configuration.changed,cloud,*,Cloud,text,The backend instance changed. Reload and sign in to the selected instance.,,active
+instance.connection.destination,cloud,*,Cloud,text,Sign in to {{host}}. Your credentials will be sent to this instance.,,active
+legal.nav.pricing,ui,*,LegalLinks,pricing,"Cloud pricing",,active
+legal.nav.terms,ui,*,LegalLinks,terms,Terms of Service,,active
+legal.nav.support,ui,*,LegalLinks,support,Support,,active
+sessions.filter.model_all,ui,SessionsPage,SessionInsights,model_all,All models,,active
+sessions.filter.model_search,ui,SessionsPage,SessionInsights,model_search,Search models…,,active
+sessions.filter.model_empty,ui,SessionsPage,SessionInsights,model_empty,No matching models,,active
+sessions.filter.model_aria,ui,SessionsPage,SessionInsights,model_aria,Filter by session model,,active
+sessions.filter.range_custom,ui,SessionsPage,SessionInsights,range_custom,Custom,,active
+sessions.filter.from,ui,SessionsPage,SessionInsights,from,Sessions from,,active
+sessions.filter.to,ui,SessionsPage,SessionInsights,to,Sessions through,,active
+sessions.filter.clear,ui,SessionsPage,SessionInsights,clear,Clear filters,,active
+sessions.group.aria,ui,SessionsPage,SessionInsights,aria,Group sessions,,active
+sessions.group.time,ui,SessionsPage,SessionInsights,time,By date,,active
+sessions.group.project,ui,SessionsPage,SessionInsights,project,By project,,active
+sessions.group.unknown_date,ui,SessionsPage,SessionInsights,unknown_date,Unknown date,,active
+sessions.sort.aria,ui,SessionsPage,SessionInsights,aria,Sort sessions,,active
+sessions.sort.recent,ui,SessionsPage,SessionInsights,recent,Recent,,active
+sessions.sort.cost,ui,SessionsPage,SessionInsights,cost,Highest cost,,active
+sessions.sort.tokens,ui,SessionsPage,SessionInsights,tokens,Most tokens,,active
+sessions.summary.count,ui,SessionsPage,SessionInsights,count,Matching sessions,,active
+sessions.summary.scope,ui,SessionsPage,SessionInsights,scope,"Token and cost totals use the selected dates for sessions with timestamped usage. Sessions without usage buckets retain lifetime totals. Turn, duration and performance metrics describe the full session. Each session and subagent is counted once.",,active
+sessions.summary.speed,ui,SessionsPage,SessionInsights,speed,Estimated speed,,active
+sessions.performance.speed,ui,SessionsPage,SessionInsights,speed,≈{{speed}} tok/s,,active
+sessions.performance.samples,ui,SessionsPage,SessionInsights,samples,{{count}} timed requests,,active
+sessions.performance.method,ui,SessionsPage,SessionInsights,method,"Output tokens / estimated request time, including response wait. Tool execution and idle time are excluded. This is not pure generation speed.",,active
+sessions.performance.first_response,ui,SessionsPage,SessionInsights,first_response,First response wait,,active
+sessions.performance.first_response_value,ui,SessionsPage,SessionInsights,first_response_value,{{seconds}}s · {{count}} samples,,active
+sessions.performance.first_response_method,ui,SessionsPage,SessionInsights,first_response_method,"Average reported time to first token. Codex measures whole turns, which can include multiple model calls.",,active
+sessions.detail.open_aria,ui,SessionsPage,SessionInsights,open_aria,View statistics for {{title}},,active
+sessions.detail.title,ui,SessionsPage,SessionInsights,title,Session statistics,,active
+sessions.detail.close,ui,SessionsPage,SessionInsights,close,Close session statistics,,active
+sessions.detail.tokens,ui,SessionsPage,SessionInsights,tokens,Token composition,,active
+sessions.detail.models,ui,SessionsPage,SessionInsights,models,Models and cost,,active
+sessions.detail.own,ui,SessionsPage,SessionInsights,own,This session,,active
+sessions.detail.subagents,ui,SessionsPage,SessionInsights,subagents,Subagents,,active
+sessions.detail.signals,ui,SessionsPage,SessionInsights,signals,Observed activity,,active
+sessions.detail.retries,ui,SessionsPage,SessionInsights,retries,Repeated requests,,active
+sessions.detail.tools,ui,SessionsPage,SessionInsights,tools,Tool calls,,active
+sessions.detail.tool_failures,ui,SessionsPage,SessionInsights,tool_failures,Tool failures,,active
+sessions.detail.errors,ui,SessionsPage,SessionInsights,errors,Errors,,active
+sessions.detail.model_calls,ui,SessionsPage,SessionInsights,model_calls,Model calls,,active
+sessions.detail.compactions,ui,SessionsPage,SessionInsights,compactions,Compactions,,active
+sessions.detail.cost_source,ui,SessionsPage,SessionInsights,cost_source,Cost source,,active
+sessions.detail.cost_reported,ui,SessionsPage,SessionInsights,cost_reported,Reported by tool,,active
+sessions.detail.cost_estimated,ui,SessionsPage,SessionInsights,cost_estimated,Model pricing estimate,,active
+sessions.detail.cost_mixed,ui,SessionsPage,SessionInsights,cost_mixed,Reported and estimated,,active
+sessions.detail.cost_unknown,ui,SessionsPage,SessionInsights,cost_unknown,Not reported,,active
+sessions.detail.pricing_unpriced,ui,SessionsPage,SessionInsights,pricing_unpriced,No published rate,,active
+sessions.detail.pricing_free,ui,SessionsPage,SessionInsights,pricing_free,Free model,,active
+sessions.detail.pricing_rates,ui,SessionsPage,SessionInsights,pricing_rates,Base USD / million tokens · Input {{input}} · Output {{output}} · Cache read {{cacheRead}} · Cache write {{cacheWrite}}. Tier and priority rates can differ.,,active
+sessions.detail.reasoning_note,ui,SessionsPage,SessionInsights,reasoning_note,Reasoning is informational and may already be included in output tokens.,,active
+sessions.detail.no_speed,ui,SessionsPage,SessionInsights,no_speed,No reliable timing samples,,active
+usage.filter.source_all,ui,DashboardPage,UsageOverview,source_all,All tools,,active
+dashboard.cost_breakdown.method,ui,DashboardPage,UsageOverview,method,"Model rates estimate API-equivalent cost, not subscription spend. Tool-reported costs take priority; missing rates are excluded.",,active
+dashboard.cost_breakdown.reported,ui,DashboardPage,UsageOverview,reported,Cost reported by the tool,,active
+dashboard.cost_breakdown.mixed,ui,DashboardPage,UsageOverview,mixed,Tool-reported costs and model estimates,,active
+dashboard.cost_breakdown.estimated,ui,DashboardPage,UsageOverview,estimated,Estimated from model pricing,,active
+dashboard.cost_breakdown.unpriced,ui,DashboardPage,UsageOverview,unpriced,No rate found. These tokens are retained but their cost is unknown.,,active
+dashboard.cost_breakdown.no_token_charge,ui,DashboardPage,UsageOverview,no_token_charge,No token charge for this source or model,,active
+dashboard.cost_breakdown.unpriced_label,ui,DashboardPage,UsageOverview,unpriced_label,Unpriced,,active
+dashboard.cost_breakdown.token_mix,ui,DashboardPage,UsageOverview,token_mix,Input {{input}} · Output {{output}} · Cache read {{read}} · Cache write {{write}},,active
+dashboard.cost_breakdown.rates,ui,DashboardPage,UsageOverview,rates,Base USD / million tokens · Input {{input}} · Output {{output}} · Cache read {{read}} · Cache write {{write}}. Tier and priority rates can differ.,,active
+dashboard.cost_breakdown.known_subtotal,ui,DashboardPage,UsageInsights,known_subtotal,Known cost subtotal,,active
+dashboard.cost_breakdown.rate_unknown,ui,DashboardPage,UsageInsights,rate_unknown,Rate unavailable,,active
+sessions.detail.not_recorded,ui,SessionsPage,UsageInsights,not_recorded,Not recorded,,active
+sessions.detail.pricing_litellm,ui,SessionsPage,UsageInsights,pricing_litellm,LiteLLM pricing,,active
+sessions.detail.pricing_curated,ui,SessionsPage,UsageInsights,pricing_curated,Maintained pricing table,,active
+sessions.page.summary,ui,SessionsPage,UsageInsights,summary,"Local sessions, usage and estimated cost.",,active
+sessions.filter.range_label_all,ui,SessionsPage,UsageInsights,range_label_all,Any time,,active
+sessions.summary.scope_help,ui,SessionsPage,UsageInsights,scope_help,About these totals,,active
+sessions.col.session,ui,SessionsPage,UsageInsights,session,Session / project,,active
+sessions.col.speed,ui,SessionsPage,UsageInsights,speed,Speed,,active
+sessions.col.actions,ui,SessionsPage,UsageInsights,actions,Actions,,active
+sessions.detail.consumption,ui,SessionsPage,UsageInsights,consumption,Usage and cost,,active
+sessions.detail.pricing_details,ui,SessionsPage,UsageInsights,pricing_details,Pricing details,,active
+sessions.detail.identifiers,ui,SessionsPage,UsageInsights,identifiers,Session identifiers,,active
+sessions.detail.session_id,ui,SessionsPage,UsageInsights,session_id,Session ID,,active
+sessions.detail.local_path,ui,SessionsPage,UsageInsights,local_path,Local path,,active
+sessions.detail.resume_command,ui,SessionsPage,SessionDetailModal,resume_command,Resume command,,active
+sessions.performance.first_response_value_single,ui,SessionsPage,SessionDetailModal,first_response_single,{{seconds}}s · {{count}} sample,,active
+sessions.storage.label,dashboard,SessionsPage,SessionRow,storage,"Transcript: {{size}}",,active
+sessions.storage.tooltip,dashboard,SessionsPage,SessionRow,storage,"Session files only · {{metric}} · {{ratio}} bytes per 1K lifetime tokens. Shared databases, caches and project files are excluded.",,active
+sessions.storage.allocated,dashboard,SessionsPage,SessionRow,storage,"allocated bytes",,active
+sessions.storage.logical,dashboard,SessionsPage,SessionRow,storage,"logical file size",,active
+sessions.storage.size,dashboard,SessionsPage,SessionRow,storage_size,"{{value}} MiB",,active
+limits.label.qoder_cn_addon_credits,ui,LimitsPage,UsageLimitsPanel,qoder_cn_addon_credits,Add-on Credits,,active
+usage.overview.kiro_notice_title,dashboard,DashboardPage,UsageOverview,kiro_notice_title,CLI token estimates,,active
+usage.overview.kiro_notice_body,dashboard,DashboardPage,UsageOverview,kiro_notice_body,"When Kiro CLI does not report token counts, tokens are estimated from new user messages, tool outputs and assistant text at ~4 characters/token. Re-sent history, system context and cache usage are not measured. Dollar amounts use model rates and do not represent Kiro credit charges.",,active
+settings.local_data.title,settings,SettingsPage,LocalDataSection,title,Local data,,active
+settings.local_data.scope,settings,SettingsPage,LocalDataSection,scope,"Device usage only; excludes account-level usage, projects and sessions.",,active
+settings.local_data.export,settings,SettingsPage,LocalDataSection,export,Export this device,,active
+settings.local_data.import,settings,SettingsPage,LocalDataSection,import,Import another device,,active
+settings.local_data.choose,settings,SettingsPage,LocalDataSection,choose,Choose file,,active
+settings.local_data.preview,settings,SettingsPage,LocalDataSection,preview,Import preview,,active
+settings.local_data.snapshot_time,settings,SettingsPage,LocalDataSection,snapshot_time,Snapshot exported: {{time}},,active
+settings.local_data.change,settings,SettingsPage,LocalDataSection,change,Device usage: {{before}} → {{after}} tokens,,active
+settings.local_data.confirm,settings,SettingsPage,LocalDataSection,confirm,Confirm merge,,active
+settings.local_data.cancel,settings,SettingsPage,LocalDataSection,cancel,Cancel,,active
+settings.local_data.sources,settings,SettingsPage,LocalDataSection,sources,Imported devices,,active
+settings.local_data.empty,settings,SettingsPage,LocalDataSection,empty,No imported devices.,,active
+settings.local_data.unavailable,settings,SettingsPage,LocalDataSection,unavailable,"Couldn't load imported devices. Export and import need the local TokenTracker app.",,active
+settings.local_data.remove,settings,SettingsPage,LocalDataSection,remove,Remove source,,active
+settings.local_data.confirm_remove,settings,SettingsPage,LocalDataSection,confirm_remove,Confirm removal,,active
+settings.local_data.removed,settings,SettingsPage,LocalDataSection,removed,Imported usage removed. This device’s original history is unchanged.,,active
+settings.local_data.imported,settings,SettingsPage,LocalDataSection,imported,Usage merged. Find the device in the existing dashboard device filter.,,active
+settings.local_data.imported_label,settings,SettingsPage,LocalDataSection,imported_label,Imported,,active
+settings.local_data.unchanged,settings,SettingsPage,LocalDataSection,unchanged,This snapshot is already imported. No changes are needed.,,active
+settings.local_data.outdated,settings,SettingsPage,LocalDataSection,outdated,A newer snapshot is already imported. This older file will not replace it.,,active
+settings.local_data.saved,settings,SettingsPage,LocalDataSection,saved,Saved to Downloads: {{filename}},,active
+settings.local_data.download_started,settings,SettingsPage,LocalDataSection,download_started,Download started. Check your browser’s downloads to confirm it was saved.,,active
+settings.local_data.error.invalid_snapshot,settings,SettingsPage,LocalDataSection,invalid_snapshot,"Unsupported, damaged or oversized file (maximum 5 MB).",,active
+settings.local_data.error.self_import,settings,SettingsPage,LocalDataSection,self_import,This file belongs to this device. It cannot be imported here.,,active
+settings.local_data.error.snapshot_conflict,settings,SettingsPage,LocalDataSection,snapshot_conflict,The snapshot version conflicts with an existing source. Check the source device.,,active
+settings.local_data.error.preview_changed,settings,SettingsPage,LocalDataSection,preview_changed,Usage changed after the preview. Choose the file again to refresh it.,,active
+settings.local_data.error.transfer_busy,settings,SettingsPage,LocalDataSection,transfer_busy,A sync or transfer is running. Try again shortly.,,active
+settings.local_data.error.legacy_imports,settings,SettingsPage,LocalDataSection,legacy_imports,Legacy merged data was found. It needs a separate migration before transferring.,,active
+settings.local_data.error.invalid_queue,settings,SettingsPage,LocalDataSection,invalid_queue,Local history could not be read completely. Nothing was imported.,,active
+settings.local_data.error.invalid_state,settings,SettingsPage,LocalDataSection,invalid_state,The local import ledger is unreadable. Keep the files and check them before retrying.,,active
+settings.local_data.error.identity_unavailable,settings,SettingsPage,LocalDataSection,identity_unavailable,This device’s identity could not be saved.,,active
+settings.local_data.error.too_many_devices,settings,SettingsPage,LocalDataSection,too_many_devices,The imported data limit has been reached. Remove an unused source first.,,active
+settings.local_data.error.unknown_device,settings,SettingsPage,LocalDataSection,unknown_device,This imported source is no longer available.,,active
+settings.local_data.error.transfer_failed,settings,SettingsPage,LocalDataSection,transfer_failed,"Transfer failed. Check the file and local app, then try again.",,active
+settings.local_data.local_history_only,dashboard,DashboardPage,LocalDataSection,local_history_only,"Offline snapshots omit session records. Select this device for context breakdown; project, session and outcome analyses always use this device's records.",,active
+limits.claude.custom_backend,ui,LimitsPage,UsageLimitsPanel,status,Custom backend — Anthropic limits not applicable,,active
+limits.cursor.connection.connect,dashboard,LimitsPage,CursorConnectionControl,connect,Connect,,active
+limits.cursor.connection.reconnect,dashboard,LimitsPage,CursorConnectionControl,reconnect,Reconnect Cursor,,active
+limits.cursor.connection.disconnect,dashboard,LimitsPage,CursorConnectionControl,disconnect,Disconnect,,active
+limits.cursor.connection.open,dashboard,LimitsPage,CursorConnectionControl,open,Open sign-in,,active
+limits.cursor.connection.cancel,dashboard,LimitsPage,CursorConnectionControl,cancel,Cancel,,active
+limits.cursor.connection.waiting,dashboard,LimitsPage,CursorConnectionControl,waiting,Waiting…,,active
+limits.cursor.connection.expired,dashboard,LimitsPage,CursorConnectionControl,expired,Cursor connection expired. Connect again to refresh usage.,,active
+limits.cursor.connection.failed,dashboard,LimitsPage,CursorConnectionControl,failed,Could not connect to Cursor. Try signing in again.,,active
+limits.cursor.connection.manage,dashboard,LimitsPage,CursorConnectionControl,manage,Cursor connection,,active
+limits.cursor.connection.retry,dashboard,LimitsPage,CursorConnectionControl,retry,Retry connection,,active
+limits.cursor.connection.description,dashboard,LimitsPage,CursorConnectionControl,description,Cursor encrypts its saved sign-in. Connect on Cursor's website to read your usage and limits.,,active
+limits.cursor.connection.privacy,dashboard,LimitsPage,CursorConnectionControl,privacy,Your sign-in credentials stay on this device and are never sent to TokenTracker servers.,,active
+dashboard.cost_breakdown.subscription_usage,ui,DashboardPage,UsageOverview,text,Subscription usage,,active
+dashboard.cost_breakdown.subscription_usage_hint,ui,DashboardPage,UsageOverview,text,Grok Bot reports product usage rather than a priced model. No public per-token rate is available; subscription fees are not allocated to these rows.,,active
+usage.evidence.title,ui,UsageDataDetails,UsageEvidence,title,Data coverage and calculation details,Coverage and cost provenance disclosure,active
+usage.evidence.unknown,ui,UsageDataDetails,UsageEvidence,unknown,Unknown,Coverage and cost provenance disclosure,active
+usage.evidence.scope,ui,UsageDataDetails,UsageEvidence,scope,"This view contains local session logs supported by the session scanner, not all provider usage.",Coverage and cost provenance disclosure,active
+usage.evidence.checked,ui,UsageDataDetails,UsageEvidence,checked,Last inventory check: {time},Coverage and cost provenance disclosure,active
+usage.evidence.latest,ui,UsageDataDetails,UsageEvidence,latest,Latest observed event: {time} (not a completeness cutoff),Coverage and cost provenance disclosure,active
+usage.evidence.complete,ui,UsageDataDetails,UsageEvidence,complete,Verified complete through: {time},Coverage and cost provenance disclosure,active
+usage.evidence.coverage,ui,UsageDataDetails,UsageEvidence,coverage,Skipped scan units: {{skipped}}. Malformed-record coverage is not measured.,Coverage and cost provenance disclosure,active
+usage.evidence.observed,ui,UsageDataDetails,UsageEvidence,observed,Observed; completeness not verified,Coverage and cost provenance disclosure,active
+usage.evidence.partial,ui,UsageDataDetails,UsageEvidence,partial,Partial scan,Coverage and cost provenance disclosure,active
+usage.evidence.not_observed,ui,UsageDataDetails,UsageEvidence,not_observed,No inventory observed; not proof of zero usage,Coverage and cost provenance disclosure,active
+usage.evidence.pricing,ui,UsageDataDetails,UsageEvidence,pricing,Price table: {status}; last successful fetch: {time},Coverage and cost provenance disclosure,active
+usage.evidence.comparison,ui,UsageDataDetails,UsageEvidence,comparison,"Local logs, deduplicated uploaded cloud-account usage, and eligible public leaderboard snapshots have different scopes. Cloud and leaderboard cutoffs are unknown here; this disclosure does not reconcile or repair their totals.",Coverage and cost provenance disclosure,active
+usage.evidence.reported,ui,UsageDataDetails,UsageEvidence,reported,"Recorded source amount (USD), including explicit zero. The source amount is not necessarily an out-of-pocket bill.",Coverage and cost provenance disclosure,active
+usage.evidence.allocated,ui,UsageDataDetails,UsageEvidence,allocated,"Some recorded turn cost is allocated across models by token share; per-model amounts are allocation estimates, not measured prices.",Coverage and cost provenance disclosure,active
+usage.evidence.mixed,ui,UsageDataDetails,UsageEvidence,mixed,Includes multiple calculation sources. Only uncovered tokens with known model rates are estimated; unavailable amounts stay unpriced.,Coverage and cost provenance disclosure,active
+usage.evidence.unpriced,ui,UsageDataDetails,UsageEvidence,unpriced,No verified rate or source amount is available; these tokens have no dollar value assigned.,Coverage and cost provenance disclosure,active
+usage.evidence.estimated,ui,UsageDataDetails,UsageEvidence,estimated,"API-equivalent estimate: uncached input, cache reads, cache writes and output use their model rates. Reasoning is not charged twice. This is not an actual bill.",Coverage and cost provenance disclosure,active
+usage.evidence.subscription,ui,UsageDataDetails,UsageEvidence,subscription,Grok Bot is subscription-product usage; no mapping to a public xAI model price is assumed.,Coverage and cost provenance disclosure,active
+usage.evidence.source,ui,UsageDataDetails,UsageEvidence,source,{source} — {status},Scan source and measured state,active
+usage.evidence.discovery,ui,UsageDataDetails,UsageEvidence,coverage,Directory discovery failures: {{failed}}. Paths and errors stay private.,Coverage and cost provenance disclosure,active
+sessions.coverage.partial,ui,SessionsPage,UsageDataDetails,summary,The session scan is incomplete,,active
+sessions.coverage.source,ui,SessionsPage,UsageDataDetails,source,{{source}} · {{failed}} scan units could not be read,,active
+limits.provider.customCredits,ui,*,CustomCredits,customCredits,Custom credit service,,active
+limits.customCredits.setup,ui,*,CustomCredits,setup,Connect a usage gateway that reports credits by model. Its API key stays on this device.,,active
+limits.customCredits.name,ui,*,CustomCredits,name,Service name (optional),,active
+limits.customCredits.gateway,ui,*,CustomCredits,gateway,Gateway URL,,active
+limits.customCredits.key,ui,*,CustomCredits,key,API key,,active
+limits.customCredits.keepKey,ui,*,CustomCredits,keepKey,Leave blank to keep the saved key,,active
+limits.customCredits.budgets,ui,*,CustomCredits,budgets,"Enter limits in credits. An empty weekly or monthly limit uses the daily budget × calendar days (UTC+8, Monday start).",,active
+limits.customCredits.budget,ui,*,CustomCredits,budget,{{period}} (budget),,active
+limits.customCredits.saved,ui,*,CustomCredits,saved,Settings saved,,active
+limits.customCredits.failed,ui,*,CustomCredits,failed,"Could not save the settings. Check the gateway URL, key and limits.",,active
+limits.customCredits.partial,ui,*,CustomCredits,partial,Some periods have no complete credit total.,,active
+limits.customCredits.history,ui,*,CustomCredits,history,Daily credit history,,active
+limits.customCredits.reported,ui,*,CustomCredits,reported,{{amount}} credits · billed by gateway,,active
+limits.customCredits.estimated,ui,*,CustomCredits,estimated,{{amount}} credits · estimated,,active
+limits.customCredits.legend,ui,*,CustomCredits,legend,Dark bars show credits billed by the gateway. Light bars allocate each model’s billed credits by daily token use. Gaps have no data.,,active
+limits.customCredits.reference,ui,*,CustomCredits,reference,Dashed line: current daily limit of {{amount}} credits.,,active
+limits.customCredits.partialDay,ui,*,CustomCredits,partialDay,{{amount}} credits · some models unpriced,,active
+limits.customCredits.positive,ui,*,CustomCredits,positive,Enter at least one credit limit. Each limit must be greater than zero.,,active
+settings.pricing.title,ui,SettingsPage,PricingSettingsCard,title,"Model prices",,active
+settings.pricing.schedule,ui,SettingsPage,PricingSettingsCard,schedule,"Prices refresh from LiteLLM. You can also refresh them here.",,active
+settings.pricing.button,ui,SettingsPage,PricingSettingsCard,button,"Update prices now",,active
+settings.pricing.updating,ui,SettingsPage,PricingSettingsCard,updating,"Updating…",,active
+settings.pricing.updated,ui,SettingsPage,PricingSettingsCard,updated,"Prices updated.",,active
+settings.pricing.failed,ui,SettingsPage,PricingSettingsCard,failed,"Update failed. Previous prices were retained. Check your connection and try again.",,active
+settings.pricing.last_updated,ui,SettingsPage,PricingSettingsCard,last_updated,"Updated {{time}}",,active
+settings.pricing.fallback,ui,SettingsPage,PricingSettingsCard,fallback,"Using local prices.",,active
+settings.pricing.load_failed,ui,SettingsPage,PricingSettingsCard,load_failed,"Unable to read the price update status.",,active
+limits.settings.enable_all,dashboard,SettingsPage,LimitsSettingsPanel,action,"Enable all",,active
+limits.settings.disable_all,dashboard,SettingsPage,LimitsSettingsPanel,action,"Disable all",,active
+limits.settings.bulk_visibility,dashboard,SettingsPage,LimitsSettingsPanel,label,"Provider visibility",,active
+limits.settings.enabled_count,dashboard,SettingsPage,LimitsSettingsPanel,detail,"{{enabled}} / {{total}} providers enabled",,active
+limits.zcode.start_grants,dashboard,LimitsPage,UsageLimitsPanel,label,"Start Plan",,active
+limits.zcode.grant_amount,dashboard,LimitsPage,UsageLimitsPanel,detail,"{{remaining}} / {{total}} tokens remaining",,active
+limits.zcode.reset_bank.title,dashboard,LimitsPage,UsageLimitsPanel,label,"Quota resets",,active
+limits.zcode.reset_bank.count,dashboard,LimitsPage,UsageLimitsPanel,detail,"{{count}} available",,active
+limits.zcode.reset_bank.earliest,dashboard,LimitsPage,UsageLimitsPanel,detail,"Earliest expiry: {{time}}",,active
+limits.zcode.reset_bank.batch,dashboard,LimitsPage,UsageLimitsPanel,detail,"{{time}} ×{{count}}",,active
+limits.zcode.other_region.title,dashboard,LimitsPage,UsageLimitsPanel,label,"{{region}} · {{plan}}",,active
+limits.zcode.other_region.snapshot,dashboard,LimitsPage,UsageLimitsPanel,detail,"Snapshot from the ZCode log, {{time}}",,active
+usage.table.horizontal_scroll,dashboard,UsagePage,UsageTableScroll,aria_label,"Scroll table horizontally",,active
+limits.zcode.region.zai,dashboard,LimitsPage,UsageLimitsPanel,label,"Z.ai",,active
+limits.zcode.region.bigmodel,dashboard,LimitsPage,UsageLimitsPanel,label,"BigModel",,active
+provider.display.kimi,shared,*,ProviderDisplay,kimi,Kimi Code,,active

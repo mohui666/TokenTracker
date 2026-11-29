@@ -107,6 +107,19 @@ function MinimaxIcon({ size = 16, className = "" }) {
   );
 }
 
+// DeepAI (deepai.org) gateway mark for the DeepAI Code desktop agent. The
+// app ships no published logo asset here, so this is a mono trace of the
+// DeepAI "D" with a signal-node terminal, drawn with currentColor so it
+// matches the other mono provider icons in both themes.
+function DeepaiIcon({ size = 16, className = "" }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" className={className} aria-hidden="true">
+      <path d="M3 2h6.75a10 10 0 010 20H3V2zm3.2 3.2v13.6h3.55a6.8 6.8 0 000-13.6H6.2z" />
+      <circle cx="19.9" cy="6.1" r="1.9" />
+    </svg>
+  );
+}
+
 function CopilotIcon({ size = 16, className = "" }) {
   return (
     <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" fillRule="evenodd" className={className}>
@@ -278,22 +291,6 @@ function PiIcon({ size = 16, className = "" }) {
   );
 }
 
-function DroidIcon({ size = 16, className = "" }) {
-  return (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" className={className}>
-      {/* antennae */}
-      <path d="M9 3v2" />
-      <path d="M15 3v2" />
-      {/* head */}
-      <rect x="4" y="6" width="16" height="13" rx="3" />
-      {/* eyes */}
-      <circle cx="9" cy="13" r="1.4" fill="currentColor" stroke="none" />
-      <circle cx="15" cy="13" r="1.4" fill="currentColor" stroke="none" />
-      {/* mouth slot */}
-      <path d="M9 16h6" />
-    </svg>
-  );
-}
 
 // ZCode is Z.ai's coding agent — use the official Z.ai logomark (three diagonal
 // slashes forming a "Z"). Mono / currentColor, so it renders through the inline
@@ -365,20 +362,36 @@ function DeepSeekHarnessIcon({ size = 16, className = "" }) {
   );
 }
 
+function DumateIcon({ size = 16, className = "" }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" className={className}>
+      <path d="M7 5h4a7 7 0 0 1 0 14H7V5Z" stroke="currentColor" strokeWidth="2" />
+    </svg>
+  );
+}
+
 const PROVIDER_ICON_MAP = {
   ACODE: AcodeIcon,
   CLAUDE: ClaudeIcon,
   ZCODE: ZcodeIcon,
   CODEBUDDY: CodeBuddyIcon,
-  // WorkBuddy ships the same Tencent "buddy" mascot mark as CodeBuddy.
+  // WorkBuddy ships the same Tencent "buddy" mascot mark as CodeBuddy. The
+  // international build reports its own source slug (`workbuddy-ai`, from
+  // ~/.workbuddy-ai), which used to fall through to the dashed placeholder
+  // on the dashboard provider cards and the logo wall.
   WORKBUDDY: CodeBuddyIcon,
+  "WORKBUDDY-AI": CodeBuddyIcon,
   CODEX: CodexIcon,
   COPILOT: CopilotIcon,
   CRAFT: CraftIcon,
   CURSOR: CursorIcon,
   DEEPSEEK: DeepSeekHarnessIcon,
   DSH: DeepSeekHarnessIcon,
-  DROID: DroidIcon,
+
+  DUMATE: DumateIcon,
+  DEEPAI: DeepaiIcon,
+  // DeepAI Code ships the DeepAI gateway mark.
+  "DEEPAI-CODE": DeepaiIcon,
   "EVERY-CODE": CodexIcon,
   GEMINI: GeminiIcon,
   GITHUB: GithubIcon,
@@ -390,6 +403,8 @@ const PROVIDER_ICON_MAP = {
   KIRO: KiroIcon,
   KILOCODE: KilocodeIcon,
   MINIMAX: MinimaxIcon,
+  // MiniMax Code (desktop agent) ships under the MiniMax brand mark.
+  "MINIMAX-CODE": MinimaxIcon,
   OPENCODE: OpenCodeIcon,
   OMP: OmpIcon,
   PI: PiIcon,
@@ -433,6 +448,10 @@ const PROVIDER_LOGO_MAP = {
   DOTS: "/brand-logos/dots.png",
   "PI-DOTS": "/brand-logos/dots.png",
   QODER: "/brand-logos/qoder.svg",
+  // Devin (devin.ai) — the three-hexagon "nodes" mark, mono like Qoder.
+  DEVIN: "/brand-logos/devin.svg",
+  // Factory / Droid — official geometric node mark from factory.com/icon.svg.
+  DROID: "/brand-logos/factory.svg",
   REASONIX: "/brand-logos/reasonix.png",
   UNSLOTH: "/brand-logos/unsloth.svg",
   // Qoder CN ships its own brand mark — the domestic edition's icon (a green
@@ -441,6 +460,10 @@ const PROVIDER_LOGO_MAP = {
   "QODER-CN": "/brand-logos/qoder-cn.svg",
   // Volcano Ark (火山方舟) Coding Plan — the Volcengine 3-mountain mark.
   "VOLCANO-ARK": "/brand-logos/volcano-ark.svg",
+  // Cline (CLI v3 / desktop app) — the official robot mark.
+  CLINE: "/brand-logos/cline.png",
+  // International TRAE mark from the installed app's resources/app/out/media/trae-logo.svg.
+  TRAE: "/brand-logos/trae.svg",
 };
 
 // AnythingLLM publishes this compact mark in white. Keep the official asset
@@ -452,6 +475,11 @@ const PROVIDER_LOGO_CLASS_MAP = {
   // as AnythingLLM: black on light backgrounds, native white on dark.
   PI: "brightness-0 dark:brightness-100",
   QODER: "dark:invert",
+  // The Devin nodes mark ships as a black currentColor trace — same
+  // dark-mode inversion treatment as the Qoder mark.
+  DEVIN: "dark:invert",
+  // Factory mark is a black mono trace of the official white-on-black icon.
+  DROID: "dark:invert",
   // The sail PNG is solid black on transparent — invert to white in dark
   // mode so it doesn't disappear against the dark dashboard background.
   DOTS: "dark:invert",

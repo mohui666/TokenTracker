@@ -18,6 +18,11 @@ export const LIMIT_PROVIDER_IDS = [
   "qoderCn",
   "codingPlan",
   "agentPlan",
+  "devin",
+  "workbuddy",
+  "workbuddyAi",
+  "deepseek",
+  "customCredits",
 ];
 
 /** Keys for ProviderIcon — mono logos use inline SVG; colored logos use /brand-logos/. */
@@ -46,6 +51,15 @@ export const LIMIT_PROVIDER_ICON_KEYS = {
   codingPlan: "VOLCANO-ARK",
   // Volcano Engine Ark Agent Plan — shares the same Ark brand mark.
   agentPlan: "VOLCANO-ARK",
+  // Devin (devin.ai) — the three-hexagon "nodes" mark under /brand-logos/.
+  devin: "DEVIN",
+  // WorkBuddy China and WorkBuddy AI each publish their own signed-in row.
+  // Both share the CodeBuddy brand mark.
+  workbuddy: "WORKBUDDY",
+  workbuddyAi: "WORKBUDDY",
+  // DeepSeek (platform.deepseek.com) — the whale mark under /brand-logos/,
+  // already present for the service-status card.
+  deepseek: "DEEPSEEK",
 };
 
 export function limitProviderIconKey(id) {
@@ -86,6 +100,16 @@ export function limitProviderName(id) {
       return copy("limits.provider.ark_coding_plan");
     case "agentPlan":
       return copy("limits.provider.ark_agent_plan");
+    case "devin":
+      return copy("limits.provider.devin");
+    case "workbuddy":
+      return copy("limits.provider.workbuddy");
+    case "workbuddyAi":
+      return copy("limits.provider.workbuddy_ai");
+    case "customCredits":
+      return copy("limits.provider.customCredits");
+    case "deepseek":
+      return copy("limits.provider.deepseek");
     default:
       return String(id || "");
   }

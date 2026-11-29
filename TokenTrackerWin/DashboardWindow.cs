@@ -48,9 +48,12 @@ internal sealed class DashboardWindow : Window
     private WebView2CompositionControl _webView = CreateWebViewControl();
     private readonly ServerManager _server;
     private bool _coreReady;
+    private WebViewActivity? _activity;
+    private bool _backdropEnabled;
     private bool _exiting;
     private Task? _initializationTask;
     private bool _recoveryInFlight;
+    private bool _tiltForwardLogged;
     private nint _hwnd;
     private string _pendingPathAndQuery = "/?app=1";
 
@@ -120,6 +123,7 @@ internal sealed class DashboardWindow : Window
         Content = _webView;
 
         Loaded += OnLoaded;
+        IsVisibleChanged += (_, _) => UpdateWebViewActivity();
         StateChanged += (_, _) =>
         {
             SyncMaxGlyph();
@@ -139,9 +143,7 @@ internal sealed class DashboardWindow : Window
             // change (minimise still minimises-to-taskbar) and without Hide(), which broke
             // Win+D restore (the HWND left DWM's minimised-windows list) and tray restore
             // (WindowState stayed Minimized, so ShowDashboard re-fired this handler).
-            _webView.Visibility = (WindowState == WindowState.Minimized)
-                ? Visibility.Collapsed
-                : Visibility.Visible;
+            UpdateWebViewActivity();
         };
         KeyDown += (_, e) => { if (e.Key == System.Windows.Input.Key.Escape) Close(); };
         _server.StatusChanged += OnServerStatusChanged;
@@ -202,6 +204,14 @@ internal sealed class DashboardWindow : Window
         base.OnSourceInitialized(e);
         _hwnd = new WindowInteropHelper(this).Handle;
 
+        // Tilt-wheel support: WPF has no horizontal-wheel routed event, and the
+        // composition-hosted WebView2 only sees WPF input — so WM_MOUSEHWHEEL
+        // (0x020E) never reaches the Chromium page. Intercept it at the window and
+        // forward it into the page (see TiltWheelScrollForwarder). The hook lives
+        // on the window, not the control, so it survives ReplaceWebViewControl()
+        // recovery rebuilds.
+        HwndSource.FromHwnd(_hwnd)?.AddHook(DashboardWndProc);
+
         // Dark window chrome so any DWM-drawn pixels stay dark (the app defaults to a
         // dark theme; a user's Settings choice still recolours the page contents).
         int dark = 1;
@@ -228,7 +238,67 @@ internal sealed class DashboardWindow : Window
     private void ApplyBackdrop(int type)
     {
         if (_hwnd == 0) return;
-        DwmSetWindowAttribute(_hwnd, DWMWA_SYSTEMBACKDROP_TYPE, ref type, sizeof(int));
+        _backdropEnabled = DwmSetWindowAttribute(_hwnd, DWMWA_SYSTEMBACKDROP_TYPE, ref type, sizeof(int)) == 0;
+    }
+
+    // ── Native window procedure ────────────────────────────────────────
+
+    /// <summary>
+    /// Dashboard HWND hook. Handles <c>WM_GETMINMAXINFO</c> so maximize stays
+    /// inside the current monitor's work area (see
+    /// <see cref="ApplyMaximizedWorkArea"/>) and forwards horizontal mouse-wheel
+    /// tilts into the hosted page. Vertical wheeling (<c>WM_MOUSEWHEEL</c>)
+    /// flows through the WebView2 control's normal WPF event channel. While
+    /// exiting or before the WebView core is up (including the
+    /// ReplaceWebViewControl recovery race) there is no page to scroll, so a
+    /// tilt message is left fully unhandled for the default window procedure.
+    /// </summary>
+    private nint DashboardWndProc(nint hwnd, int msg, nint wParam, nint lParam, ref bool handled)
+    {
+        if (msg == WM_GETMINMAXINFO)
+        {
+            ApplyMaximizedWorkArea(hwnd, lParam);
+            // Leave unhandled so WPF can still write MinWidth/MinHeight into
+            // the track sizes. WPF does not overwrite ptMaxPosition/ptMaxSize.
+            return nint.Zero;
+        }
+
+        if (msg != WM_MOUSEHWHEEL) return nint.Zero;
+        if (_exiting || !_coreReady) return nint.Zero;
+
+        try
+        {
+            var core = _webView.CoreWebView2;
+            if (core is null) return nint.Zero;
+
+            var delta = TiltWheelScrollForwarder.ExtractWheelDelta(wParam);
+            // lParam carries the cursor position in screen device pixels;
+            // PointFromScreen converts it to control-relative DIP, which is what
+            // the page's elementFromPoint expects (1 DIP = 1 CSS pixel on the
+            // composition control).
+            var (sx, sy) = TiltWheelScrollForwarder.ExtractScreenPoint(lParam);
+            var point = _webView.PointFromScreen(new System.Windows.Point(sx, sy));
+            var script = TiltWheelScrollForwarder.BuildScrollScript(
+                _coreReady, _exiting, delta, point.X, point.Y);
+            if (script is null) return nint.Zero;
+
+            if (!_tiltForwardLogged)
+            {
+                _tiltForwardLogged = true;
+                Log($"tilt wheel forwarded: delta={delta} point=({point.X:0.#},{point.Y:0.#})");
+            }
+            _ = core.ExecuteScriptAsync(script); // fire-and-forget, like the other injected scripts
+        }
+        catch (Exception ex)
+        {
+            // PointFromScreen / the CoreWebView2 getter can throw while the control
+            // is being rebuilt; a lost tilt tick must never reach the dispatcher.
+            Log($"tilt wheel forward failed: {ex.Message}");
+            return nint.Zero;
+        }
+
+        handled = true;
+        return new nint(1);
     }
 
     // ── WebView2 ───────────────────────────────────────────────────────
@@ -318,19 +388,7 @@ internal sealed class DashboardWindow : Window
         // alpha 0 or 255 are supported.
         Environment.SetEnvironmentVariable("WEBVIEW2_DEFAULT_BACKGROUND_COLOR", "0");
 
-        // Disable Chromium background/occlusion throttling. The dashboard window is
-        // often occluded (other windows on top) while still visible in the taskbar;
-        // WebView2 would otherwise suspend/throttle its JS — stalling the page's
-        // timers and background refresh until the window is brought forward. These
-        // flags keep the page's timers + network running while occluded.
-        var options = new CoreWebView2EnvironmentOptions
-        {
-            AdditionalBrowserArguments =
-                "--disable-background-timer-throttling " +
-                "--disable-renderer-backgrounding " +
-                "--disable-backgrounding-occluded-windows",
-        };
-        var env = await CoreWebView2Environment.CreateAsync(null, userDataFolder, options);
+        var env = await CoreWebView2Environment.CreateAsync(null, userDataFolder, null);
         await _webView.EnsureCoreWebView2Async(env);
         _coreReady = true;
 
@@ -341,6 +399,10 @@ internal sealed class DashboardWindow : Window
         _webView.DefaultBackgroundColor = System.Drawing.Color.FromArgb(0, 0, 0, 0);
 
         var core = _webView.CoreWebView2;
+        var view = _webView;
+        _activity = new WebViewActivity(
+            visible => view.Visibility = visible ? Visibility.Visible : Visibility.Collapsed,
+            core.Resume, core.TrySuspendAsync, Log);
         core.Settings.AreDefaultContextMenusEnabled = false;
         core.Settings.IsStatusBarEnabled = false;
 
@@ -374,7 +436,7 @@ internal sealed class DashboardWindow : Window
         // Top-level navigations away from the local server go to the system browser.
         core.NavigationStarting += (_, e) =>
         {
-            Log($"nav starting uri={e.Uri}");
+            Log($"nav starting uriPresent={!string.IsNullOrEmpty(e.Uri)} uriLen={e.Uri?.Length ?? 0}");
             if (Uri.TryCreate(e.Uri, UriKind.Absolute, out var uri)
                 && uri.Scheme is "http" or "https"
                 && uri.Host is not ("127.0.0.1" or "localhost"))
@@ -390,6 +452,7 @@ internal sealed class DashboardWindow : Window
             {
                 Log($"nav completed uri={_webView.CoreWebView2.Source}");
                 await ApplyNativeChromeAsync();
+                UpdateWebViewActivity();
             }
             catch (Exception ex)
             {
@@ -403,12 +466,12 @@ internal sealed class DashboardWindow : Window
         // does, so we can log client-side route transitions for diagnostics.
         core.HistoryChanged += (_, _) =>
         {
-            try { Log($"history changed uri={_webView.CoreWebView2.Source}"); } catch { }
+            try { Log($"history changed uriPresent={!string.IsNullOrEmpty(_webView.CoreWebView2.Source)} uriLen={_webView.CoreWebView2.Source?.Length ?? 0}"); } catch { }
         };
 
         // The injected script posts setting changes, and the injected title bar
         // (ApplyNativeChromeAsync) posts "win:*" for the window controls + drag.
-        core.WebMessageReceived += (_, e) =>
+        core.WebMessageReceived += async (sender, e) =>
         {
             string msg;
             try { msg = e.TryGetWebMessageAsString(); }
@@ -420,7 +483,26 @@ internal sealed class DashboardWindow : Window
                 {
                     using var doc = JsonDocument.Parse(msg);
                     if (!doc.RootElement.TryGetProperty("type", out var t)) return;
-                    if (t.GetString() == "getSettings")
+                    if (t.GetString() == "saveLocalUsageExport")
+                    {
+                        // Core.WebMessageReceived is emitted by the top-level document;
+                        // iframe messages use the separate CoreWebView2Frame event.
+                        var requestId = doc.RootElement.TryGetProperty("requestId", out var id)
+                            && id.ValueKind == JsonValueKind.String ? id.GetString() ?? "" : "";
+                        if (!Guid.TryParseExact(requestId, "D", out _)) return;
+                        LocalUsageExportResult result;
+                        if (!ReferenceEquals(sender, core) || !ReferenceEquals(core, _webView.CoreWebView2)
+                            || !LocalUsageExport.PermitsSource(e.Source, core.Source, _server.BaseUrl))
+                            result = new(requestId, false, ErrorCode: "forbidden_source");
+                        else
+                        {
+                            try { result = LocalUsageExport.Save(doc.RootElement, LocalUsageExport.GetDownloadsDirectory()); }
+                            catch { result = new(requestId, false, ErrorCode: "save_failed"); }
+                        }
+                        var json = JsonSerializer.Serialize(result);
+                        await core.ExecuteScriptAsync("window.dispatchEvent(new CustomEvent('tokentracker:local-export-result',{detail:" + json + "}));");
+                    }
+                    else if (t.GetString() == "getSettings")
                     {
                         NativeSettingsRequested?.Invoke();
                     }
@@ -435,7 +517,17 @@ internal sealed class DashboardWindow : Window
                              && doc.RootElement.TryGetProperty("name", out var actionName)
                              && actionName.GetString() is { } name)
                     {
-                        NativeActionRequested?.Invoke(name);
+                        if (name == "openURL")
+                        {
+                            if (doc.RootElement.TryGetProperty("value", out var externalValue)
+                                && externalValue.GetString() is { } externalUrl
+                                && Uri.TryCreate(externalUrl, UriKind.Absolute, out var externalUri)
+                                && string.IsNullOrEmpty(externalUri.UserInfo)
+                                && (externalUri.Scheme == Uri.UriSchemeHttps
+                                    || (externalUri.Scheme == Uri.UriSchemeHttp && externalUri.IsLoopback)))
+                                OpenInBrowser(externalUri.AbsoluteUri);
+                        }
+                        else NativeActionRequested?.Invoke(name);
                     }
                     else if (t.GetString() == "nativeSetting"
                              && doc.RootElement.TryGetProperty("key", out var k)
@@ -512,6 +604,7 @@ internal sealed class DashboardWindow : Window
         //     rules apply — letting the acrylic backdrop show through.
         //  3. Wrap localStorage.setItem to notify native when tray-facing settings change.
         await core.AddScriptToExecuteOnDocumentCreatedAsync(
+            "window.__TOKENTRACKER_LOCAL_EXPORT__=true;" +
             "try{if(!localStorage.getItem('tokentracker-theme')){" +
             "localStorage.setItem('tokentracker-theme','dark');" +
             "document.documentElement.classList.add('dark');}" +
@@ -536,7 +629,11 @@ internal sealed class DashboardWindow : Window
         // ?app=1 → dashboard renders in native-app layout (Clawd companion, native
         // component treatment, transparent root + 28px drag strip), matching macOS.
         NavigateWhenServerReady("/?app=1");
+        UpdateWebViewActivity();
     }
+
+    private void UpdateWebViewActivity() =>
+        _activity?.Update(IsVisible && WindowState != WindowState.Minimized, false);
 
     public void PushPetSettings(bool visible, string size, string character, string botColor)
     {
@@ -563,6 +660,8 @@ internal sealed class DashboardWindow : Window
     private void ReplaceWebViewControl()
     {
         if (_exiting) return;
+        _activity?.Dispose();
+        _activity = null;
         _coreReady = false;
         var old = _webView;
         Content = null;
@@ -642,7 +741,7 @@ internal sealed class DashboardWindow : Window
         // specific (html.native-windows-app …) and force the shells fully transparent.
         // The frosted tint lives only on the body's ::before overlay at low alpha, so
         // the window's DWM acrylic shows through. Solid cards keep their own bg.
-        const string css = """
+        var css = """
             ::-webkit-scrollbar{display:none!important}
             *{-webkit-user-select:none;user-select:none}
             input,textarea{-webkit-user-select:text;user-select:text}
@@ -671,9 +770,9 @@ internal sealed class DashboardWindow : Window
               z-index:0!important;
               pointer-events:none!important;
               border-radius:10px!important;
-              /* Frosted blur restored — this is the glass/translucent texture. */
-              backdrop-filter:blur(40px) saturate(135%)!important;
-              -webkit-backdrop-filter:blur(40px) saturate(135%)!important;
+              /* Older Windows keeps one CSS fallback when DWM cannot supply acrylic. */
+              backdrop-filter:blur(28px) saturate(135%)!important;
+              -webkit-backdrop-filter:blur(28px) saturate(135%)!important;
             }
             html.native-windows-app.dark body.tt-native-glass-shell::before{
               background:
@@ -726,6 +825,8 @@ internal sealed class DashboardWindow : Window
             }
             #tt-titlebar{background:transparent!important}
             """;
+        if (_backdropEnabled)
+            css += "html.native-windows-app.dark body.tt-native-glass-shell::before,html.native-windows-app:not(.dark) body.tt-native-glass-shell::before{backdrop-filter:none!important;-webkit-backdrop-filter:none!important;}";
         var js =
             "document.documentElement.classList.add('native-app','native-windows-app');" +
             "document.body&&document.body.classList.add('tt-native-glass-shell');" +
@@ -855,11 +956,11 @@ internal sealed class DashboardWindow : Window
 
     /// <summary>
     /// Read the user's currency choice + USD→currency rate from the dashboard's
-    /// localStorage. Returns ("$", 1) until the WebView is ready or on any failure.
+    /// localStorage. Returns null when the WebView cannot supply a current value.
     /// </summary>
-    public async Task<(string Symbol, decimal Rate)> ReadCurrencyAsync()
+    public async Task<(string Symbol, decimal Rate)?> ReadCurrencyAsync()
     {
-        if (!_coreReady) return ("$", 1m);
+        if (!_coreReady) return null;
         try
         {
             var raw = await _webView.CoreWebView2.ExecuteScriptAsync(
@@ -885,7 +986,7 @@ internal sealed class DashboardWindow : Window
             }
             return (symbol, rate);
         }
-        catch { return ("$", 1m); }
+        catch { return null; }
     }
 
     /// <summary>
@@ -960,10 +1061,46 @@ internal sealed class DashboardWindow : Window
         if (!_exiting) ReleasedForIdle?.Invoke(this);
     }
 
+    /// <summary>
+    /// Constrains maximize to the current monitor's work area so a visible
+    /// (non-auto-hide) taskbar is not covered. Coordinates come from
+    /// <c>GetMonitorInfo</c> in device pixels, matching <c>MINMAXINFO</c> and
+    /// the app's PerMonitorV2 DPI awareness — no DIP conversion, and not the
+    /// primary-only <see cref="SystemParameters.WorkArea"/>. Auto-hide already
+    /// falls out of <c>rcWork == rcMonitor</c>. On failure the default
+    /// <c>MINMAXINFO</c> is left unchanged.
+    /// </summary>
+    private static void ApplyMaximizedWorkArea(nint hwnd, nint lParam)
+    {
+        if (lParam == 0) return;
+
+        var monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if (monitor == 0) return;
+
+        var info = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
+        if (!GetMonitorInfo(monitor, ref info)) return;
+
+        if (!MaximizedWorkArea.TryCompute(
+                new MaximizedWorkArea.ScreenRect(info.rcWork.Left, info.rcWork.Top, info.rcWork.Right, info.rcWork.Bottom),
+                new MaximizedWorkArea.ScreenRect(info.rcMonitor.Left, info.rcMonitor.Top, info.rcMonitor.Right, info.rcMonitor.Bottom),
+                out var placement))
+        {
+            return;
+        }
+
+        var mmi = Marshal.PtrToStructure<MINMAXINFO>(lParam);
+        mmi.ptMaxPosition = new POINT { X = placement.PositionX, Y = placement.PositionY };
+        mmi.ptMaxSize = new POINT { X = placement.SizeX, Y = placement.SizeY };
+        Marshal.StructureToPtr(mmi, lParam, fDeleteOld: false);
+    }
+
     // ── P/Invoke + constants ───────────────────────────────────────────
 
     private const int WM_NCLBUTTONDOWN = 0xA1;
     private const int HTCAPTION = 2;
+    private const int WM_MOUSEHWHEEL = 0x020E; // horizontal wheel tilt (no WPF routing exists for it)
+    private const int WM_GETMINMAXINFO = 0x0024;
+    private const int MONITOR_DEFAULTTONEAREST = 0x00000002;
 
     // DWM (Win10 2004+ / Win11)
     private const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
@@ -976,11 +1113,43 @@ internal sealed class DashboardWindow : Window
     [StructLayout(LayoutKind.Sequential)]
     private struct MARGINS { public int Left, Right, Top, Bottom; }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct POINT { public int X, Y; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RECT { public int Left, Top, Right, Bottom; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MINMAXINFO
+    {
+        public POINT ptReserved;
+        public POINT ptMaxSize;
+        public POINT ptMaxPosition;
+        public POINT ptMinTrackSize;
+        public POINT ptMaxTrackSize;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct MONITORINFO
+    {
+        public int cbSize;
+        public RECT rcMonitor;
+        public RECT rcWork;
+        public int dwFlags;
+    }
+
     [DllImport("user32.dll")]
     private static extern bool ReleaseCapture();
 
     [DllImport("user32.dll")]
     private static extern nint SendMessage(nint hWnd, int msg, nint wParam, nint lParam);
+
+    [DllImport("user32.dll")]
+    private static extern nint MonitorFromWindow(nint hwnd, int flags);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetMonitorInfo(nint hMonitor, ref MONITORINFO lpmi);
 
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(nint hwnd, int attr, ref int value, int size);

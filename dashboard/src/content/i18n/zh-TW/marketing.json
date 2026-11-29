@@ -130,7 +130,19 @@
   "landing.v3.how.scene.session_title": "工作階段日誌 · 上一輪",
   "landing.v3.how.scene.appended": "已在本機附加",
   "landing.v3.how.scene.total_tokens": "Token 總量",
-  "landing.discovery.tracked_usage": "Token Tracker 按模型、專案和時間範圍統計輸入、輸出、快取及快取寫入 token，並讀取 Claude、Codex、Cursor、Gemini、Antigravity、Qoder、Qoder CN 和 Command Code 等 14 家工具的使用額度。",
-  "landing.discovery.limits_summary": "查看 14 家工具的即時額度和訂閱狀態；Antigravity、Qoder 等本機來源支援保留最近一次有效結果。",
-  "landing.discovery.faq_usage": "按模型、專案和時間範圍統計輸入、輸出、快取及快取寫入 token，並顯示 Claude、Codex、Cursor、Gemini、Antigravity、Qoder、Qoder CN 和 Command Code 等 14 家工具的使用額度。"
+  "landing.discovery.tracked_usage": "Token Tracker 按模型、專案和時間範圍統計輸入、輸出、快取及快取寫入 token，並讀取 Claude、Codex、Cursor、Gemini、Antigravity、Qoder、Qoder CN、Command Code、Devin、WorkBuddy 等 18 家工具的使用額度。",
+  "landing.discovery.limits_summary": "查看 18 家工具的即時額度和訂閱狀態；Antigravity、Qoder 等本機來源支援保留最近一次有效結果。",
+  "landing.discovery.faq_usage": "按模型、專案和時間範圍統計輸入、輸出、快取及快取寫入 token，並顯示 Claude、Codex、Cursor、Gemini、Antigravity、Qoder、Qoder CN、Command Code、Devin、WorkBuddy 等 18 家工具的使用額度。",
+  "limits.settings.bulk_visibility": "服務商顯示",
+  "limits.settings.enabled_count": "已開啟 {{enabled}} / {{total}} 個服務商",
+  "limits.settings.enable_all": "全部開啟",
+  "limits.settings.disable_all": "全部關閉",
+  "limits.zcode.reset_bank.batch": "{{time}} ×{{count}}",
+  "limits.zcode.reset_bank.title": "額度重設",
+  "limits.zcode.reset_bank.count": "{{count}} 次可用",
+  "limits.zcode.reset_bank.earliest": "最早 {{time}} 到期",
+  "limits.zcode.start_grants": "Start 方案",
+  "limits.zcode.grant_amount": "剩餘 {{remaining}} / {{total}} Token",
+  "limits.zcode.other_region.title": "{{region}} · {{plan}}",
+  "limits.zcode.other_region.snapshot": "來自 ZCode 日誌的快照,{{time}}"
 }

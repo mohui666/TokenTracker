@@ -3,6 +3,8 @@ const os = require("node:os");
 const path = require("node:path");
 const fs = require("node:fs/promises");
 const { test } = require("node:test");
+const publicAnon = [Buffer.from('{"alg":"HS256"}').toString("base64url"),
+  Buffer.from('{"role":"anon"}').toString("base64url"), "test-signature"].join(".");
 
 // These tests only exercise hook/config/notify wiring, never the copied runtime
 // or a real first sync. Skip both so each cmdInit doesn't copy ~10 MB and spawn
@@ -40,6 +42,12 @@ async function waitForFile(filePath, { timeoutMs = 1500, intervalMs = 50 } = {})
     await new Promise((resolve) => setTimeout(resolve, intervalMs));
   }
   return null;
+}
+
+function completedMarkerScript(markerPath, valueSource) {
+  // A marker becomes visible only after its payload is complete. Keep empty
+  // content observable as a failure rather than teaching readers to ignore it.
+  return `const fs = require('node:fs');\nconst marker = ${JSON.stringify(markerPath)};\nfs.writeFileSync(marker + '.tmp', ${valueSource});\nfs.renameSync(marker + '.tmp', marker);`;
 }
 
 function flattenHookEntries(entries) {
@@ -103,7 +111,7 @@ test("notify handler runs local source sync without a cloud device token", async
     await fs.mkdir(path.dirname(trackerBinPath), { recursive: true });
     await fs.writeFile(
       trackerBinPath,
-      `require("node:fs").writeFileSync(${JSON.stringify(markerPath)}, JSON.stringify(process.argv.slice(2)));\n`,
+      `${completedMarkerScript(markerPath, "JSON.stringify(process.argv.slice(2))")}\n`,
       "utf8",
     );
     await fs.writeFile(
@@ -130,7 +138,9 @@ test("notify handler runs local source sync without a cloud device token", async
   }
 });
 
-test("notify handler chains executable original notify commands and skips stale explicit paths", async () => {
+test("notify handler chains executable original notify commands and skips stale explicit paths", {
+  skip: process.platform === "win32" && "Fixture launches a POSIX shebang executable; Windows Node notify chaining is covered separately",
+}, async () => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-notify-chain-"));
   try {
     const markerPath = path.join(tmp, "unsafe-marker");
@@ -153,7 +163,7 @@ test("notify handler chains executable original notify commands and skips stale 
     await fs.mkdir(skyDir, { recursive: true });
     await fs.writeFile(
       skyPath,
-      `#!/usr/bin/env node\nrequire('node:fs').writeFileSync(${JSON.stringify(markerPath)}, 'ran');\n`,
+      `#!/usr/bin/env node\n${completedMarkerScript(markerPath, "'ran'")}\n`,
       "utf8",
     );
     await fs.chmod(skyPath, 0o755);
@@ -183,7 +193,7 @@ test("notify handler skips an original notify that nests itself", async () => {
     const skyPath = path.join(tmp, "SkyComputerUseClient");
     await fs.writeFile(
       skyPath,
-      `#!/usr/bin/env node\nrequire('node:fs').writeFileSync(${JSON.stringify(markerPath)}, 'ran');\n`,
+      `#!/usr/bin/env node\n${completedMarkerScript(markerPath, "'ran'")}\n`,
       "utf8",
     );
     await fs.chmod(skyPath, 0o755);
@@ -210,13 +220,13 @@ test("notify handler skips a nested self notify referenced through a symlinked p
     const trackerDir = path.join(tmp, "tracker");
     await fs.mkdir(trackerDir, { recursive: true });
     const linkDir = path.join(tmp, "tracker-link");
-    await fs.symlink(trackerDir, linkDir, "dir");
+    await fs.symlink(trackerDir, linkDir, process.platform === "win32" ? "junction" : "dir");
     const notifyPath = path.join(linkDir, "notify.cjs");
     const markerPath = path.join(tmp, "sky-marker");
     const skyPath = path.join(tmp, "SkyComputerUseClient");
     await fs.writeFile(
       skyPath,
-      `#!/usr/bin/env node\nrequire('node:fs').writeFileSync(${JSON.stringify(markerPath)}, 'ran');\n`,
+      `#!/usr/bin/env node\n${completedMarkerScript(markerPath, "'ran'")}\n`,
       "utf8",
     );
     await fs.chmod(skyPath, 0o755);
@@ -247,7 +257,7 @@ test("notify handler skips a stale nested notify pointing into a .tokentracker d
     await fs.mkdir(trackerDir, { recursive: true });
     await fs.writeFile(
       skyPath,
-      `#!/usr/bin/env node\nrequire('node:fs').writeFileSync(${JSON.stringify(markerPath)}, 'ran');\n`,
+      `#!/usr/bin/env node\n${completedMarkerScript(markerPath, "'ran'")}\n`,
       "utf8",
     );
     await fs.chmod(skyPath, 0o755);
@@ -275,7 +285,7 @@ test("notify handler avoids duplicating existing payload args when chaining", as
     const shimPath = path.join(tmp, "dedupe-notify.js");
     await fs.writeFile(
       shimPath,
-      `require('node:fs').writeFileSync(${JSON.stringify(markerPath)}, process.argv.slice(2).join('|'));\n`,
+      `${completedMarkerScript(markerPath, "process.argv.slice(2).join('|')")}\n`,
       "utf8",
     );
 
@@ -299,7 +309,7 @@ test("notify handler skips interpreter original notify when script target is mis
     const missingScriptPath = path.join(tmp, "missing-notify.js");
     await fs.writeFile(
       fakeNodePath,
-      `#!/usr/bin/env node\nrequire('node:fs').writeFileSync(${JSON.stringify(markerPath)}, process.argv.slice(2).join('|'));\n`,
+      `#!/usr/bin/env node\n${completedMarkerScript(markerPath, "process.argv.slice(2).join('|')")}\n`,
       "utf8",
     );
     await fs.chmod(fakeNodePath, 0o755);
@@ -329,7 +339,7 @@ test("notify handler skips node-like original notify without a script target", a
     const fakeNodePath = path.join(tmp, "node");
     await fs.writeFile(
       fakeNodePath,
-      `#!/usr/bin/env node\nrequire('node:fs').writeFileSync(${JSON.stringify(markerPath)}, process.argv.slice(2).join('|'));\n`,
+      `#!/usr/bin/env node\n${completedMarkerScript(markerPath, "process.argv.slice(2).join('|')")}\n`,
       "utf8",
     );
     await fs.chmod(fakeNodePath, 0o755);
@@ -362,7 +372,9 @@ test("notify handler skips node-like original notify without a script target", a
   }
 });
 
-test("notify handler validates env split-string interpreter targets", async () => {
+test("notify handler validates env split-string interpreter targets", {
+  skip: process.platform === "win32" && "Fixture requires the POSIX env interpreter and shebang execution",
+}, async () => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-notify-chain-"));
   try {
     const markerPath = path.join(tmp, "env-split-marker");
@@ -371,7 +383,7 @@ test("notify handler validates env split-string interpreter targets", async () =
     const explicitScriptPath = path.join(tmp, "notify-script.js");
     await fs.writeFile(
       fakeEnvPath,
-      `#!/usr/bin/env node\nrequire('node:fs').writeFileSync(${JSON.stringify(markerPath)}, process.argv.slice(2).join('|'));\n`,
+      `#!/usr/bin/env node\n${completedMarkerScript(markerPath, "process.argv.slice(2).join('|')")}\n`,
       "utf8",
     );
     await fs.chmod(fakeEnvPath, 0o755);
@@ -532,16 +544,20 @@ test("notify handler validates env split-string interpreter targets", async () =
   }
 });
 
-test("notify handler treats exe-suffixed runtimes as node-like interpreters", async () => {
+test("notify handler treats exe-suffixed runtimes as node-like interpreters", {
+  skip: process.platform === "win32" && "Fixture uses shebang scripts named .exe rather than Windows PE executables",
+}, async () => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-notify-chain-"));
   try {
     for (const runtimeName of ["node", "bun", "deno"]) {
       const markerPath = path.join(tmp, `${runtimeName}-exe-marker`);
       const fakeRuntimePath = path.join(tmp, `${runtimeName}.exe`);
       const explicitScriptPath = path.join(tmp, `${runtimeName}-notify.js`);
+      // Publish a completed marker: readers can otherwise observe the empty
+      // file between writeFileSync opening it and writing its payload.
       await fs.writeFile(
         fakeRuntimePath,
-        `#!/usr/bin/env node\nrequire('node:fs').writeFileSync(${JSON.stringify(markerPath)}, process.argv.slice(2).join('|'));\n`,
+        `#!/usr/bin/env node\nconst fs = require('node:fs');\nconst marker = ${JSON.stringify(markerPath)};\nfs.writeFileSync(marker + '.tmp', process.argv.slice(2).join('|'));\nfs.renameSync(marker + '.tmp', marker);\n`,
         "utf8",
       );
       await fs.chmod(fakeRuntimePath, 0o755);
@@ -576,7 +592,9 @@ test("notify handler treats exe-suffixed runtimes as node-like interpreters", as
   }
 });
 
-test("notify handler skips bun and deno original notify when payload token is not a script", async () => {
+test("notify handler skips bun and deno original notify when payload token is not a script", {
+  skip: process.platform === "win32" && "Fixture creates POSIX shebang Bun and Deno launchers",
+}, async () => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "tokentracker-notify-chain-"));
   try {
     for (const runtimeName of ["bun", "deno"]) {
@@ -586,7 +604,7 @@ test("notify handler skips bun and deno original notify when payload token is no
       const lockFilePath = path.join(tmp, `${runtimeName}-lock.json`);
       await fs.writeFile(
         fakeRuntimePath,
-        `#!/usr/bin/env node\nrequire('node:fs').writeFileSync(${JSON.stringify(markerPath)}, process.argv.slice(2).join('|'));\n`,
+        `#!/usr/bin/env node\nconst fs = require('node:fs');\nconst marker = ${JSON.stringify(markerPath)};\nfs.writeFileSync(marker + '.tmp', process.argv.slice(2).join('|'));\nfs.renameSync(marker + '.tmp', marker);\n`,
         "utf8",
       );
       await fs.chmod(fakeRuntimePath, 0o755);
@@ -739,7 +757,7 @@ test("notify handler preserves legitimate repeated payload args when chaining", 
     const shimPath = path.join(tmp, "repeat-notify.js");
     await fs.writeFile(
       shimPath,
-      `require('node:fs').writeFileSync(${JSON.stringify(markerPath)}, process.argv.slice(2).join('|'));\n`,
+      `${completedMarkerScript(markerPath, "process.argv.slice(2).join('|')")}\n`,
       "utf8",
     );
 
@@ -1094,7 +1112,7 @@ test("notify handler still chains normal original notify commands", async () => 
     const shimPath = path.join(tmp, "safe-notify.js");
     await fs.writeFile(
       shimPath,
-      `require('node:fs').writeFileSync(${JSON.stringify(markerPath)}, process.argv.slice(2).join('|'));\n`,
+      `${completedMarkerScript(markerPath, "process.argv.slice(2).join('|')")}\n`,
       "utf8",
     );
 
@@ -1118,7 +1136,7 @@ test("notify handler chains the independent Acode original notify", async () => 
     const shimPath = path.join(tmp, "acode-notify.js");
     await fs.writeFile(
       shimPath,
-      `require('node:fs').writeFileSync(${JSON.stringify(markerPath)}, process.argv.slice(2).join('|'));\n`,
+      `${completedMarkerScript(markerPath, "process.argv.slice(2).join('|')")}\n`,
       "utf8",
     );
 
@@ -1159,8 +1177,10 @@ test("init preserves existing config fields and scrubs retired cloud keys", asyn
         {
           installedAt: "2026-04-01T00:00:00.000Z",
           baseUrl: "https://self-hosted.example",
+          anonKey: publicAnon,
           dashboardUrl: "https://dashboard.example",
           deviceToken: "device-token",
+          deviceTokenBaseUrl: "https://self-hosted.example",
           deviceId: "device-id",
           customFlag: true,
         },

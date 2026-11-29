@@ -80,6 +80,24 @@ final class WeeklyLimitResetDetectorTests: XCTestCase {
         XCTAssertTrue(events.isEmpty, "advancing reset_at without a usage drop must not celebrate")
     }
 
+    func testAntigravitySlidingDeadlineOnlyCelebratesAfterOriginalReset() {
+        let key = "antigravity.primary"
+        func poll(_ pct: Double, now: Double, reset: Double, snapshot: WeeklyLimitResetDetector.Snapshot)
+            -> (events: [LimitResetEvent], snapshot: WeeklyLimitResetDetector.Snapshot) {
+            detector.evaluate(readings: [("antigravity", key, "Claude 7d", pct, reset)],
+                              snapshot: snapshot, now: now)
+        }
+        let first = poll(40, now: 1000, reset: 5000, snapshot: .init())
+        let early = poll(10, now: 1120, reset: 5120, snapshot: first.snapshot)
+        XCTAssertTrue(early.events.isEmpty)
+        XCTAssertEqual(early.snapshot.lastPercent[key], 10)
+        let before = poll(45, now: 4999, reset: 8999, snapshot: early.snapshot)
+        XCTAssertTrue(before.events.isEmpty)
+        let due = poll(1, now: 5000, reset: 9000, snapshot: before.snapshot)
+        XCTAssertEqual(due.events.map { $0.previousPercent }, [45])
+        XCTAssertEqual(due.snapshot.lastResetAt[key], 9000)
+    }
+
     func testCooldownSuppressesRepeat() {
         let (_, baseline) = detector.evaluate(readings: reading(90, resetAt: 5000), snapshot: .init(), now: 1000)
         let (firstEvents, afterFirst) = detector.evaluate(readings: reading(2, resetAt: 9000), snapshot: baseline, now: 2000)
@@ -174,6 +192,66 @@ final class WeeklyLimitResetDetectorTests: XCTestCase {
         )
     }
 
+    func testZCodeStartPlanReadingsUseLabelledBuckets() throws {
+        let json = """
+        {
+          "fetched_at": "2026-09-25T00:00:00Z",
+          "claude": { "configured": false },
+          "codex": { "configured": false },
+          "cursor": { "configured": false },
+          "gemini": { "configured": false },
+          "kiro": { "configured": false },
+          "antigravity": { "configured": false },
+          "zcode": {
+            "configured": true,
+            "error": null,
+            "plan_kind": "start-plan",
+            "primary_window": { "used_percent": 100, "reset_at": "2026-09-25T16:00:00Z" },
+            "secondary_window": { "used_percent": 20, "reset_at": "2026-09-25T16:00:00Z" },
+            "buckets": [
+              { "label": "GLM-5.3", "entitlement_id": "ent_glm_5p3", "window": { "used_percent": 100, "reset_at": "2026-09-25T16:00:00Z" } },
+              { "label": "GLM-5.3-Flash", "entitlement_id": "ent_glm_5p3f", "window": { "used_percent": 20, "reset_at": "2026-09-25T16:00:00Z" } },
+              { "label": "GLM-5.3-Flash · ZCode Weekend Build", "entitlement_id": "ent-wk-1", "window": { "used_percent": 1, "reset_at": "2026-09-28T01:00:00Z" } }
+            ]
+          }
+        }
+        """
+        let response = try JSONDecoder().decode(UsageLimitsResponse.self, from: Data(json.utf8))
+        let readings = response.limitWindowReadings()
+
+        XCTAssertEqual(
+            readings.map { "\($0.windowKey)|\($0.windowLabel)" },
+            [
+                "zcode.bucket.ent_glm_5p3|GLM-5.3",
+                "zcode.bucket.ent_glm_5p3f|GLM-5.3-Flash",
+                "zcode.bucket.ent-wk-1|GLM-5.3-Flash · ZCode Weekend Build",
+            ]
+        )
+    }
+
+    func testZCodeStartPlanReadingsKeepFixedLabelsWithoutBuckets() throws {
+        let json = """
+        {
+          "fetched_at": "2026-09-25T00:00:00Z",
+          "claude": { "configured": false },
+          "codex": { "configured": false },
+          "cursor": { "configured": false },
+          "gemini": { "configured": false },
+          "kiro": { "configured": false },
+          "antigravity": { "configured": false },
+          "zcode": {
+            "configured": true,
+            "plan_kind": "start-plan",
+            "primary_window": { "used_percent": 10, "reset_at": "2026-09-25T16:00:00Z" },
+            "secondary_window": { "used_percent": 20, "reset_at": "2026-09-25T16:00:00Z" }
+          }
+        }
+        """
+        let response = try JSONDecoder().decode(UsageLimitsResponse.self, from: Data(json.utf8))
+
+        XCTAssertEqual(response.limitWindowReadings().map(\.windowLabel), ["GLM-5.2", "GLM-5-Turbo"])
+    }
+
     func testArkPlansDecodeAndKeepIndependentResetWindows() throws {
         let json = """
         {
@@ -207,10 +285,12 @@ final class WeeklyLimitResetDetectorTests: XCTestCase {
         XCTAssertEqual(LimitResetProviderIconCatalog.svgFilename(for: "agentPlan"), "volcano-ark.svg")
     }
 
-    func testReadingsUsePlanAndBonusLabelsForQoderAndQoderCn() throws {
-        // The menu-bar panel renders these windows as "Plan" / "Bonus"
-        // (Strings.qoderPlanLabel / qoderBonusLabel); the reset detector must
-        // use the same labels so notification copy matches the UI.
+    func testReadingsUsePlanBonusAndAddonLabelsForQoderAndQoderCn() throws {
+        // The menu-bar panel renders these windows as "Plan" / "Add-on" /
+        // "Bonus" (Strings.qoderPlanLabel / qoderAddonLabel / qoderBonusLabel);
+        // the reset detector must use the same labels so notification copy
+        // matches the UI. The add-on row has no reset date, so its reading
+        // carries a nil resetAt and must never fire a reset notification.
         let json = """
         {
           "fetched_at": "2026-08-14T00:00:00Z",
@@ -224,12 +304,14 @@ final class WeeklyLimitResetDetectorTests: XCTestCase {
             "configured": true,
             "error": null,
             "primary_window": { "used_percent": 12, "reset_at": "2026-08-14T05:00:00Z" },
+            "tertiary_window": { "used_percent": 6, "used_credits": 67, "limit_credits": 1100, "remaining_credits": 1033 },
             "secondary_window": { "used_percent": 3, "reset_at": "2026-08-20T00:00:00Z" }
           },
           "qoderCn": {
             "configured": true,
             "error": null,
             "primary_window": { "used_percent": 40, "reset_at": "2026-08-14T05:00:00Z" },
+            "tertiary_window": { "used_percent": 8, "reset_at": "2026-08-20T00:00:00Z" },
             "secondary_window": { "used_percent": 8, "reset_at": "2026-08-20T00:00:00Z" }
           }
         }
@@ -239,12 +321,82 @@ final class WeeklyLimitResetDetectorTests: XCTestCase {
 
         XCTAssertEqual(
             readings.map { $0.windowKey },
-            ["qoder.primary", "qoder.secondary", "qoderCn.primary", "qoderCn.secondary"]
+            [
+                "qoder.primary", "qoder.tertiary", "qoder.secondary",
+                "qoderCn.primary", "qoderCn.tertiary", "qoderCn.secondary",
+            ]
         )
         XCTAssertEqual(
             readings.map { "\($0.provider).\($0.windowLabel)" },
-            ["qoder.Plan", "qoder.Bonus", "qoderCn.Plan", "qoderCn.Bonus"]
+            [
+                "qoder.\(Strings.qoderPlanLabel)", "qoder.\(Strings.qoderAddonLabel)", "qoder.\(Strings.qoderBonusLabel)",
+                "qoderCn.\(Strings.qoderPlanLabel)", "qoderCn.\(Strings.qoderAddonLabel)", "qoderCn.\(Strings.qoderBonusLabel)"
+            ]
         )
+        XCTAssertEqual(readings.map { $0.usedPercent }, [12, 6, 3, 40, 8, 8])
+        func resetSeconds(_ key: String) -> Double? {
+            readings.first { $0.windowKey == key }?.resetAt
+        }
+        XCTAssertNotNil(resetSeconds("qoder.primary"))
+        // The add-on pack never renews: no reset date, no reset notification.
+        XCTAssertNil(resetSeconds("qoder.tertiary"))
+        XCTAssertNotNil(resetSeconds("qoderCn.tertiary"))
+    }
+
+    func testDevinDecodesOptionalWindowsAndEmitsReadings() throws {
+        // Devin windows are optional: a weekly-only plan must not fabricate a
+        // daily reading, and a hidden/absent window must never fire.
+        let json = """
+        {
+          "fetched_at": "2026-09-12T00:00:00Z",
+          "claude": { "configured": false },
+          "codex": { "configured": false },
+          "cursor": { "configured": false },
+          "gemini": { "configured": false },
+          "kiro": { "configured": false },
+          "antigravity": { "configured": false },
+          "devin": {
+            "configured": true,
+            "error": null,
+            "plan_label": "Pro",
+            "primary_window": { "used_percent": 40, "reset_at": "2026-09-13T08:00:00Z", "limit_window_seconds": 86400 },
+            "secondary_window": { "used_percent": 90, "reset_at": "2026-09-20T08:00:00Z", "limit_window_seconds": 604800 }
+          }
+        }
+        """
+        let response = try JSONDecoder().decode(UsageLimitsResponse.self, from: Data(json.utf8))
+        XCTAssertEqual(response.devin?.planLabel, "Pro")
+        XCTAssertEqual(response.devin?.primaryWindow?.limitWindowSeconds, 86400)
+
+        let readings = response.limitWindowReadings()
+        XCTAssertEqual(readings.map { $0.windowKey }, ["devin.primary", "devin.secondary"])
+        XCTAssertEqual(readings.map { $0.windowLabel }, ["Daily", "Weekly"])
+        XCTAssertEqual(readings.map { $0.usedPercent }, [40, 90])
+        XCTAssertEqual(LimitResetProviderIconCatalog.svgFilename(for: "devin"), "devin.svg")
+    }
+
+    func testDevinWeeklyOnlyPlanSkipsAbsentDailyWindow() throws {
+        let json = """
+        {
+          "fetched_at": "2026-09-12T00:00:00Z",
+          "claude": { "configured": false },
+          "codex": { "configured": false },
+          "cursor": { "configured": false },
+          "gemini": { "configured": false },
+          "kiro": { "configured": false },
+          "antigravity": { "configured": false },
+          "devin": {
+            "configured": true,
+            "error": null,
+            "primary_window": null,
+            "secondary_window": { "used_percent": 25, "reset_at": "2026-09-20T08:00:00Z" }
+          }
+        }
+        """
+        let response = try JSONDecoder().decode(UsageLimitsResponse.self, from: Data(json.utf8))
+        XCTAssertNil(response.devin?.primaryWindow ?? nil)
+        let readings = response.limitWindowReadings()
+        XCTAssertEqual(readings.map { $0.windowKey }, ["devin.secondary"])
     }
 
     func testCelebrationProviderIconMappingsCoverAssetAndSVGProviders() {

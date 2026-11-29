@@ -26,6 +26,11 @@ final class DashboardWindowController: NSObject, NSWindowDelegate, WKNavigationD
     private var webView: WKWebView?
     private var loadingOverlay: NSView?
     private var loadingHostingController: NSHostingController<AnyView>?
+    /// Non-nil while the window is parked on the "couldn't load" state, which is
+    /// also how a reopen tells that the window needs a fresh load rather than a
+    /// plain order-front.
+    private var loadFailureOverlay: NSView?
+    private var loadFailureHostingController: NSHostingController<AnyView>?
     /// A newly launched app may overlap the previous version briefly while the
     /// updater relaunches it. Keep every WKWebView request queued until
     /// ServerManager has replaced the listener on the fixed dashboard port.
@@ -68,6 +73,12 @@ final class DashboardWindowController: NSObject, NSWindowDelegate, WKNavigationD
         if let window {
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
+            // Reopening a window that never loaded must start a new attempt,
+            // otherwise the user keeps landing on the same dead overlay.
+            if loadFailureOverlay != nil {
+                reload()
+                return
+            }
             syncChromeAppearanceFromWebView()
             injectMainCardCornerRadius()
             return
@@ -79,6 +90,7 @@ final class DashboardWindowController: NSObject, NSWindowDelegate, WKNavigationD
         // Earliest paint: transparent root so NSVisualEffectView is visible (index.html also sets native-app via nativeBridge).
         let transparencyBootstrap = """
         (function(){
+          window.__TOKENTRACKER_LOCAL_EXPORT__ = true;
           document.documentElement.classList.add('native-app');
           var s=document.createElement('style');
           s.textContent='html,html.dark{background:transparent!important}body{background:transparent!important}';
@@ -125,10 +137,7 @@ final class DashboardWindowController: NSObject, NSWindowDelegate, WKNavigationD
         container.addSubview(dragBar)
 
         // Loading overlay with spinner
-        let overlay = makeLoadingOverlay()
-        overlay.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(overlay)
-        self.loadingOverlay = overlay
+        installLoadingOverlay(in: container)
 
         NSLayoutConstraint.activate([
             webView.topAnchor.constraint(equalTo: container.topAnchor),
@@ -141,10 +150,6 @@ final class DashboardWindowController: NSObject, NSWindowDelegate, WKNavigationD
             // Must match dashboard `AppLayout` top `h-7` (28pt) drag strip. A taller bar covers the
             // sidebar buttons, causing mouseDown to be consumed by performDrag.
             dragBar.heightAnchor.constraint(equalToConstant: 28),
-            overlay.topAnchor.constraint(equalTo: container.topAnchor),
-            overlay.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-            overlay.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            overlay.trailingAnchor.constraint(equalTo: container.trailingAnchor),
         ])
 
         // Create window
@@ -192,9 +197,20 @@ final class DashboardWindowController: NSObject, NSWindowDelegate, WKNavigationD
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    /// Restart the dashboard load from a clean state: clears the failure view,
+    /// resets the retry budget and puts the loading overlay back up. Shared by
+    /// the in-window Retry button, the menu-bar Retry button and a reopen of a
+    /// window parked on the failure state. A no-op when no window is open.
     func reload() {
+        guard let container = window?.contentView else { return }
+        dismissLoadFailureOverlay()
         retryCount = 0
-        webView?.reload()
+        installLoadingOverlay(in: container)
+        if let current = webView?.url, isLocalDashboardURL(current) {
+            loadDashboard(current)
+        } else if let url = URL(string: Constants.serverBaseURL + "?app=1") {
+            loadDashboard(url)
+        }
     }
 
     private func loadDashboard(_ url: URL) {
@@ -203,7 +219,8 @@ final class DashboardWindowController: NSObject, NSWindowDelegate, WKNavigationD
             return
         }
         pendingDashboardURL = nil
-        webView?.load(URLRequest(url: url))
+        var request = URLRequest(url: url)
+        webView?.load(request)
     }
 
     /// Match dashboard light/dark so native glass / `NSVisualEffectView` + window chrome follow the web theme.
@@ -258,7 +275,15 @@ final class DashboardWindowController: NSObject, NSWindowDelegate, WKNavigationD
         let js = """
         (function(){
           var d = \(isDark ? "true" : "false");
-          if (d) { document.documentElement.classList.add('dark'); } else { document.documentElement.classList.remove('dark'); }
+          // Only write the class directly when the dashboard follows the system.
+          // When the user pinned light/dark, a direct write would hijack the
+          // pinned theme; the event alone refreshes the frontend cache.
+          try {
+            var t = localStorage.getItem('tokentracker-theme') || 'system';
+            if (t === 'system') {
+              if (d) { document.documentElement.classList.add('dark'); } else { document.documentElement.classList.remove('dark'); }
+            }
+          } catch (e) {}
           window.dispatchEvent(new CustomEvent('native:systemAppearanceChanged', { detail: { isDark: d } }));
         })();
         """
@@ -334,6 +359,20 @@ final class DashboardWindowController: NSObject, NSWindowDelegate, WKNavigationD
         return overlay
     }
 
+    private func installLoadingOverlay(in container: NSView) {
+        guard loadingOverlay == nil else { return }
+        let overlay = makeLoadingOverlay()
+        overlay.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(overlay)
+        NSLayoutConstraint.activate([
+            overlay.topAnchor.constraint(equalTo: container.topAnchor),
+            overlay.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            overlay.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            overlay.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+        ])
+        loadingOverlay = overlay
+    }
+
     private func dismissLoadingOverlay() {
         guard let overlay = loadingOverlay else { return }
         // Keep drawsBackground false so native glass / vibrancy shows through non-painted areas (sidebar + window chrome).
@@ -344,6 +383,61 @@ final class DashboardWindowController: NSObject, NSWindowDelegate, WKNavigationD
             overlay.removeFromSuperview()
             self?.loadingOverlay = nil
             self?.loadingHostingController = nil
+        }
+    }
+
+    // MARK: - Load Failure
+
+    /// Replaces the loading overlay with an actionable error once the retry
+    /// budget is spent. The previous silent `return` left the mascot spinning
+    /// forever with no way back inside the app (issue #557).
+    private func presentLoadFailure(reason: String) {
+        guard let container = window?.contentView else { return }
+        dismissLoadingOverlay()
+        dismissLoadFailureOverlay()
+
+        let hosting = NSHostingController(
+            rootView: AnyView(
+                DashboardLoadFailureView(reason: reason) { [weak self] in
+                    self?.reload()
+                }
+            )
+        )
+        let overlay = hosting.view
+        overlay.wantsLayer = true
+        overlay.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+        overlay.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(overlay)
+        NSLayoutConstraint.activate([
+            overlay.topAnchor.constraint(equalTo: container.topAnchor),
+            overlay.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            overlay.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            overlay.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+        ])
+        loadFailureOverlay = overlay
+        loadFailureHostingController = hosting
+    }
+
+    private func dismissLoadFailureOverlay() {
+        loadFailureOverlay?.removeFromSuperview()
+        loadFailureOverlay = nil
+        loadFailureHostingController = nil
+    }
+
+    /// Single failure path for both provisional and committed navigation errors.
+    private func handleNavigationFailure(_ error: Error) {
+        // `stopLoading()` and ordinary navigation replacement report a cancel;
+        // neither means the dashboard is unreachable.
+        if (error as NSError).code == NSURLErrorCancelled { return }
+        retryCount += 1
+        guard retryCount <= maxRetries else {
+            presentLoadFailure(reason: error.localizedDescription)
+            return
+        }
+        let delay = min(Double(retryCount) * 2, 10)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, let url = URL(string: Constants.serverBaseURL + "?app=1") else { return }
+            self.loadDashboard(url)
         }
     }
 
@@ -386,6 +480,8 @@ final class DashboardWindowController: NSObject, NSWindowDelegate, WKNavigationD
         closingWindow.contentView = nil
         loadingOverlay = nil
         loadingHostingController = nil
+        loadFailureOverlay = nil
+        loadFailureHostingController = nil
         pendingDashboardURL = nil
         self.webView = nil
         self.window = nil
@@ -399,12 +495,23 @@ final class DashboardWindowController: NSObject, NSWindowDelegate, WKNavigationD
     ) {
         let name = message.name
         let body = message.body
+        let sourceURL = message.frameInfo.request.url
+        let mainFrame = message.frameInfo.isMainFrame
+        let sender = message.webView
         Task { @MainActor [weak self] in
-            self?.handleScriptMessage(name: name, body: body)
+            self?.handleScriptMessage(name: name, body: body, sourceURL: sourceURL, mainFrame: mainFrame, sender: sender)
         }
     }
 
-    private func handleScriptMessage(name: String, body: Any) {
+    private func handleScriptMessage(name: String, body: Any, sourceURL: URL?, mainFrame: Bool, sender: WKWebView?) {
+        if name == "nativeBridge", let message = body as? [String: Any],
+           message["type"] as? String == "saveLocalUsageExport", let sender {
+            let expected = URL(string: Constants.serverBaseURL)!
+            let permitted = LocalUsageExport.permitsSource(sourceURL, current: webView?.url, expected: expected,
+                                                          mainFrame: mainFrame, ownWebView: sender === webView)
+            NativeBridge.shared.saveLocalUsageExport(message: message, source: sender, permitted: permitted)
+            return
+        }
         if name == "nativeBridge" {
             NativeBridge.shared.handle(message: body)
             return
@@ -458,7 +565,7 @@ final class DashboardWindowController: NSObject, NSWindowDelegate, WKNavigationD
     // MARK: - WKNavigationDelegate
 
     private func isLocalDashboardURL(_ url: URL) -> Bool {
-        url.host == "localhost" || url.host == "127.0.0.1"
+        return url.host == "localhost" || url.host == "127.0.0.1"
     }
 
     func webView(
@@ -475,11 +582,8 @@ final class DashboardWindowController: NSObject, NSWindowDelegate, WKNavigationD
             decisionHandler(.allow)
             return
         }
-
         let isMainFrameNavigation = navigationAction.targetFrame?.isMainFrame ?? true
-        // Only promote top-level user clicks to the system browser. Subframe
-        // clicks (e.g. the Cloud IP Check iframe) should stay inside the
-        // iframe so embedded tools can navigate normally.
+        // User-initiated external links go to the system browser.
         if (url.scheme == "http" || url.scheme == "https"),
            navigationAction.navigationType == .linkActivated,
            isMainFrameNavigation {
@@ -525,13 +629,17 @@ final class DashboardWindowController: NSObject, NSWindowDelegate, WKNavigationD
         didFailProvisionalNavigation navigation: WKNavigation!,
         withError error: Error
     ) {
-        retryCount += 1
-        guard retryCount <= maxRetries else { return }
-        let delay = min(Double(retryCount) * 2, 10)
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self, let url = URL(string: Constants.serverBaseURL + "?app=1") else { return }
-            self.loadDashboard(url)
-        }
+        handleNavigationFailure(error)
+    }
+
+    /// A main document that started loading and then failed leaves the loading
+    /// overlay up just as a provisional failure does, so it takes the same path.
+    func webView(
+        _ webView: WKWebView,
+        didFail navigation: WKNavigation!,
+        withError error: Error
+    ) {
+        handleNavigationFailure(error)
     }
 }
 

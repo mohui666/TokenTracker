@@ -3,6 +3,7 @@ const path = require("node:path");
 const fs = require("node:fs");
 
 const { readJson } = require("./fs");
+const { readCursorConnection, normalizeCursorSubject } = require("./cursor-login");
 const { readSqliteFirstValue } = require("./sqlite-reader");
 
 // ── Path resolution ──
@@ -15,7 +16,8 @@ function resolveCursorPaths({ home, platform = process.platform, env = process.e
     appDir = pathForPlatform.join(h, "Library", "Application Support", "Cursor");
   } else if (platform === "win32") {
     const appData =
-      (typeof env.APPDATA === "string" && env.APPDATA.trim()) ||
+      ((!home || h === os.homedir() || env !== process.env) &&
+        typeof env.APPDATA === "string" && env.APPDATA.trim()) ||
       pathForPlatform.join(h, "AppData", "Roaming");
     appDir = pathForPlatform.join(appData, "Cursor");
   } else {
@@ -31,7 +33,8 @@ function resolveCursorPaths({ home, platform = process.platform, env = process.e
   };
 }
 
-function isCursorInstalled({ home, platform, env } = {}) {
+function isCursorInstalled({ home, platform, env, trackerDir } = {}) {
+  if (readCursorConnection({ home, trackerDir }).status !== "disconnected") return true;
   const { appDir } = resolveCursorPaths({ home, platform, env });
   try {
     return fs.statSync(appDir).isDirectory();
@@ -65,7 +68,7 @@ function readCursorAccessTokenFromStateDb(stateDbPath, deps = {}) {
 }
 
 /**
- * Extract Cursor session cookie from local SQLite + cli-config.json.
+ * Prefer TokenTracker's browser connection, then Cursor's plaintext local login.
  * Returns { cookie, userId } or null on failure.
  *
  * Cookie format: WorkosCursorSessionToken=<userId>%3A%3A<jwt>
@@ -75,19 +78,21 @@ function readCursorAccessTokenFromStateDb(stateDbPath, deps = {}) {
  *   - Google sign-in via WorkOS:    "google-oauth2|<numeric>" → kept verbatim
  *   - other WorkOS subjects:        "github|…", "oidc|…"      → kept verbatim
  */
-function extractCursorSessionToken({ home, platform, env, deps } = {}) {
-  const auth = extractCursorAuth({ home, platform, env, deps });
+function extractCursorSessionToken({ home, platform, env, deps, trackerDir } = {}) {
+  const auth = extractCursorAuth({ home, platform, env, deps, trackerDir });
   if (!auth) return null;
   return { cookie: auth.cookie, userId: auth.userId };
 }
 
 /**
  * Extract the Cursor web session and API bearer token from Cursor's own local
- * login state. The raw access token is needed for Cursor's first-party Connect
+ * login state or an explicit TokenTracker browser connection. The raw access token is needed for Cursor's first-party Connect
  * RPCs, while callers that only need the web cookie should continue using
  * extractCursorSessionToken so the token is not propagated unnecessarily.
  */
-function extractCursorAuth({ home, platform, env, deps } = {}) {
+function extractCursorAuth({ home, platform, env, deps, trackerDir } = {}) {
+  const connection = readCursorConnection({ home, trackerDir });
+  if (connection.status !== "disconnected") return connection.auth || null;
   const { stateDbPath, cliConfigPath } = resolveCursorPaths({ home, platform, env });
 
   // 1. Extract JWT from SQLite
@@ -96,7 +101,9 @@ function extractCursorAuth({ home, platform, env, deps } = {}) {
     return null;
   }
   const jwt = readCursorAccessTokenFromStateDb(stateDbPath, deps);
-  if (!jwt || jwt.length < 10) return null;
+  // Encrypted Cursor Safe Storage values must not be treated as JWTs and must
+  // never trigger OS keychain decryption (see #1029 revert / #1043).
+  if (!jwt || jwt.length < 10 || jwt.startsWith('cursor-safe-storage:')) return null;
 
   // 2. Extract userId — try cli-config.json first, fall back to JWT decode
   let userId = extractUserIdFromCliConfig(cliConfigPath);
@@ -108,20 +115,6 @@ function extractCursorAuth({ home, platform, env, deps } = {}) {
   // 3. Build cookie
   const cookie = `WorkosCursorSessionToken=${userId}%3A%3A${jwt}`;
   return { cookie, userId, accessToken: jwt };
-}
-
-// WorkOS OAuth subject prefixes Cursor accepts as-is in the session cookie.
-// Verified against cursor.com/api/usage-summary (issue #88).
-const WORKOS_OAUTH_SUBJECT_RE = /^(google-oauth2|github|oidc|auth0)\|[^|]+$/;
-
-function normalizeCursorSubject(subject) {
-  if (!subject) return null;
-  // Native Cursor: "auth0|user_XXXXX" → strip provider prefix, return "user_XXXXX"
-  const native = subject.match(/\|(user_[A-Za-z0-9_]+)$/);
-  if (native) return native[1];
-  // WorkOS-bridged OAuth: keep the full "<provider>|<id>" subject
-  if (WORKOS_OAUTH_SUBJECT_RE.test(subject)) return subject;
-  return null;
 }
 
 function extractUserIdFromCliConfig(configPath) {
@@ -192,7 +185,7 @@ function resolveCursorRedirect(location, baseUrl) {
  * Fetch full usage CSV from Cursor API.
  * Returns raw CSV string or throws on error.
  */
-function fetchCursorUsageCsv({ cookie, timeoutMs = 30000, fetchImpl = fetch }) {
+function fetchCursorUsageCsv({ cookie, timeoutMs = 90000, fetchImpl = fetch }) {
   return fetchImpl(CURSOR_CSV_URL, {
     method: "GET",
     headers: {
@@ -241,13 +234,99 @@ function fetchCursorUsageSummary({ cookie, timeoutMs = 30000, fetchImpl = fetch 
     signal: AbortSignal.timeout(timeoutMs),
   }).then(async (res) => {
     if (res.status === 401 || res.status === 403) {
-      throw new Error("Cursor session expired — re-login in Cursor to refresh");
+      const error = new Error("Cursor session expired — re-login in Cursor to refresh");
+      error.code = "AUTH_EXPIRED";
+      throw error;
     }
     if (!res.ok) {
       throw new Error(`Cursor API returned ${res.status}`);
     }
     return res.json();
   });
+}
+
+function isCursorGrokBot(model) {
+  return typeof model === "string" && /^grok-bot-/i.test(model);
+}
+
+async function fetchCursorGrokBotUsage({
+  accessToken, sinceMs, untilMs, fetchImpl = fetch,
+}) {
+  const signal = AbortSignal.timeout(60000);
+  async function request(method, body = {}) {
+    const response = await fetchImpl(`${CURSOR_RPC_ORIGIN}/aiserver.v1.DashboardService/${method}`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json",
+        "Connect-Protocol-Version": "1",
+      },
+      body: JSON.stringify(body),
+      signal,
+      redirect: "error",
+    });
+    if (!response.ok) throw new Error(`Cursor ${method} returned ${response.status}`);
+    const result = await response.json();
+    if (!result || typeof result !== "object" || Array.isArray(result) ||
+        "error" in result || "message" in result || "code" in result) {
+      throw new Error(`Invalid Cursor ${method} response`);
+    }
+    return result;
+  }
+  const [{ teams = [] }, { userId }] = await Promise.all([request("GetTeams"), request("GetMe")]);
+  if (!Number.isSafeInteger(userId) || userId <= 0 || !Array.isArray(teams) ||
+      teams.some(team => !Number.isSafeInteger(team?.id) || team.id <= 0)) {
+    throw new Error("Invalid Cursor account membership");
+  }
+  const records = [];
+  const pageSize = 1000;
+  for (const teamId of [null, ...new Set(teams.map(team => team.id))]) {
+    const scope = teamId === null ? {} : { teamId, userId };
+    const pageRequest = page => request("GetFilteredUsageEvents", {
+      ...scope, page, pageSize, startDate: String(sinceMs), endDate: String(untilMs),
+    });
+    const first = await pageRequest(1);
+    const total = first.totalUsageEventsCount ?? (Object.keys(first).length === 0 ? 0 : null);
+    if (!Number.isSafeInteger(total) || total < 0) throw new Error("Invalid Cursor usage event count");
+    const pageCount = Math.max(1, Math.ceil(total / pageSize));
+    function collect(page, number) {
+      const events = page.usageEventsDisplay ?? (total === 0 ? [] : null);
+      if (!Array.isArray(events) || (number > 1 && page.totalUsageEventsCount !== total) ||
+          events.length !== Math.min(pageSize, total - (number - 1) * pageSize)) {
+        throw new Error("Incomplete Cursor usage event pages");
+      }
+      // A repeated billable event can be real. Only complete, stable page sets
+      // are accepted, and all occurrences in them contribute to the total.
+      for (const event of events) {
+        if (!isCursorGrokBot(event?.model)) continue;
+        const timestamp = Number(event.timestamp);
+        if (!Number.isSafeInteger(timestamp)) throw new Error("Invalid Cursor usage timestamp");
+        if (timestamp < sinceMs || timestamp > untilMs) continue;
+        const usage = event.tokenUsage ?? {};
+        const counts = [usage.inputTokens ?? 0, usage.cacheReadTokens ?? 0,
+          usage.cacheWriteTokens ?? 0, usage.outputTokens ?? 0];
+        const cents = usage.totalCents;
+        if (counts.some(n => !Number.isSafeInteger(n) || n < 0) ||
+            (cents !== undefined && (!Number.isFinite(cents) || cents < 0))) {
+          throw new Error("Invalid Cursor Grok Bot usage totals");
+        }
+        const [inputTokens, cacheReadTokens, cacheWriteTokens, outputTokens] = counts;
+        records.push({
+          date: new Date(timestamp).toISOString(),
+          model: event.model,
+          inputTokens, cacheReadTokens, cacheWriteTokens, outputTokens,
+          tokenUsage: { totalCents: cents },
+        });
+      }
+    }
+    collect(first, 1);
+    for (let start = 2; start <= pageCount; start += 6) {
+      const count = Math.min(6, pageCount - start + 1);
+      const pages = await Promise.all(Array.from({ length: count }, (_, i) => pageRequest(start + i)));
+      pages.forEach((page, i) => collect(page, start + i));
+    }
+  }
+  return records;
 }
 
 function readProtoVarint(buffer, offset) {
@@ -494,10 +573,25 @@ function parseCursorCsv(csvText) {
       cacheReadTokens: toNum(fields[cacheReadIdx]),
       outputTokens: toNum(fields[outputIdx]),
       totalTokens: toNum(fields[totalIdx]),
-      cost: toFloat(fields[costIdx]),
+      cost: /^\$?\d+(?:\.\d+)?$/.test(stripQuotes(fields[costIdx]).trim())
+        ? Number(stripQuotes(fields[costIdx]).trim().replace(/^\$/, "")) : null,
     };
 
-    if (record.totalTokens <= 0 && record.inputTokens <= 0 && record.outputTokens <= 0) continue;
+    // Token presence is judged on the component columns (not the Total
+    // column) so a cache-read-only row survives even when Cursor's Total
+    // disagrees — the isAllZeroUsage gate downstream counts these same
+    // component fields. Request-only rows (e.g. bot/automation calls that
+    // consumed no tokens, issue #998) are real usage events: they are kept
+    // when the row carries a model identity, so parseCursorApiIncremental
+    // can import them as 0-token/1-request records pairing with the #997
+    // cloud-side request retention. Rows with no tokens and no model are
+    // degenerate placeholders and stay dropped.
+    const hasTokens =
+      record.inputTokens > 0 ||
+      record.cacheWriteTokens > 0 ||
+      record.cacheReadTokens > 0 ||
+      record.outputTokens > 0;
+    if (!hasTokens && !String(record.model || "").trim()) continue;
 
     records.push(record);
   }
@@ -509,12 +603,13 @@ function parseCursorCsv(csvText) {
  * Normalize a Cursor CSV record to TokenTracker's standard token format.
  */
 function normalizeCursorUsage(record) {
+  const { amount, eventCostCoverage } = require("./cost-provenance");
   const inputTokens = Math.max(0, Math.floor(record.inputTokens || 0));
   const cacheWrite = Math.max(0, Math.floor(record.cacheWriteTokens || 0));
   const cacheRead = Math.max(0, Math.floor(record.cacheReadTokens || 0));
   const outputTokens = Math.max(0, Math.floor(record.outputTokens || 0));
   const totalTokens = inputTokens + outputTokens + cacheWrite + cacheRead;
-  return {
+  const result = {
     input_tokens: inputTokens,
     cached_input_tokens: cacheRead,
     cache_creation_input_tokens: cacheWrite,
@@ -534,6 +629,15 @@ function normalizeCursorUsage(record) {
     // token count.
     billable_total_tokens: totalTokens,
   };
+  // The CSV Cost column is paid/export cost, NOT API-equivalent list price.
+  // Only opaque Bot products use this path; preserve subscription metadata.
+  if (/^grok-bot-/.test(String(record.model || "").toLowerCase())) {
+    const cents = amount(record.tokenUsage?.totalCents);
+    const usd = cents === null ? amount(record.cost) : cents / 100;
+    result.cost_coverage = eventCostCoverage(result, usd, cents === null ? "cursor_csv_cost" : "cursor_total_cents");
+    result.total_cost_usd = usd ?? 0;
+  }
+  return result;
 }
 
 function isCursorBillableKind(kind) {
@@ -593,6 +697,8 @@ module.exports = {
   extractCursorAuth,
   extractCursorSessionToken,
   fetchCursorUsageCsv,
+  fetchCursorGrokBotUsage,
+  isCursorGrokBot,
   fetchCursorUsageSummary,
   decodeCursorSandAccessStatus,
   decodeCursorSandUsageStatus,
