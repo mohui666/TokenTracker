@@ -44,10 +44,6 @@ internal sealed class UsagePoller : IDisposable
     private int _refreshInFlight;
     private int _refreshRequested;
 
-    // The loopback CLI caches account reads by authenticated user: summaries
-    // for two minutes and charts for five. Local data and limits keep this
-    // poller's one-minute cadence without repeated cloud transfers.
-
     /// <summary>
     /// When true, each poll also gathers the heatmap + model-breakdown stats the pet's
     /// quip pool uses (two extra calls). The tray sets this from the pet's visibility so
@@ -101,9 +97,8 @@ internal sealed class UsagePoller : IDisposable
         }, token);
     }
 
-    public void RefreshNow(bool forceAccount = true)
+    public void RefreshNow()
     {
-        if (forceAccount) Interlocked.Exchange(ref _forceRefreshRequested, 1);
         var token = _cts?.Token ?? CancellationToken.None;
         // Do not pass the token to Task.Run itself. A manual refresh can be
         // requested just as Start() replaces the CTS; scheduling with the old
@@ -131,7 +126,6 @@ internal sealed class UsagePoller : IDisposable
                 // requests together so a slow provider quota reader cannot add
                 // another full network round-trip to the visible refresh.
                 var includeLimits = IncludeLimits;
-                var forceAccount = Interlocked.Exchange(ref _forceRefreshRequested, 0) == 1;
                 var statsTask = FetchAsync(token);
                 var limitsTask = includeLimits ? FetchLimitsAsync(token) : null;
                 var stats = await statsTask;
@@ -189,7 +183,6 @@ internal sealed class UsagePoller : IDisposable
         {
             var today = DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
             var tzQuery = TimeZoneQuery();
-            var refreshQuery = forceAccount ? "&refresh=1" : string.Empty;
 
             var summaryUrl = $"{_baseUrl()}/functions/tokentracker-usage-summary"
                              + $"?from={today}&to={today}{tzQuery}";

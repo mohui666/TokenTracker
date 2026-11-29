@@ -862,7 +862,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private void OnSyncCompleted()
     {
         _isSyncing = false;
-        _poller.RefreshNow(forceAccount: false);
+        _poller.RefreshNow();
         PostToUi(() =>
         {
             _petWindow?.ApplySyncing(false);
