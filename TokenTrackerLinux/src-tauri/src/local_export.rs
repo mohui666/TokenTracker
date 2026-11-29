@@ -58,10 +58,8 @@ impl ExportMessage {
             && !self.content.is_empty()
             && self.content.len() <= MAXIMUM_BYTES
             && !self.content.contains('\0')
-            && (self.format != "json"
-                || serde_json::from_str::<serde_json::Value>(&self.content)
-                    .map(|value| value.is_object())
-                    .unwrap_or(false))
+            && serde_json::from_str::<serde_json::Value>(&self.content)
+                .is_ok_and(|value| value.is_object())
     }
 
     pub fn failure(&self, code: &'static str) -> ExportResult {

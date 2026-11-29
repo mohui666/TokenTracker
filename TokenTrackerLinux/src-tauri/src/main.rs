@@ -384,7 +384,7 @@ fn main() {
         .manage(DashboardBaseUrl::default())
         .invoke_handler(tauri::generate_handler![
             pet::pet_bridge,
-            local_export::save_cloud_usage_export,
+            local_export::save_local_usage_export,
             set_ui_zoom
         ])
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {

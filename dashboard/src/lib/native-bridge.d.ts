@@ -1,6 +1,6 @@
-export function saveCloudUsageExport(options: {
+export function saveLocalUsageExport(options: {
   filename: string;
   content: string;
-  format: "csv" | "json";
+  format: "json";
   signal?: AbortSignal;
 }): Promise<null | { saved: true; filename: string }>;

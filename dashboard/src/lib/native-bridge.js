@@ -192,7 +192,7 @@ export function saveLocalUsageExport({ filename, content, format, signal }) {
       if (!detail || detail.requestId !== requestId) return;
       const savedName = detail.filename;
       const collisionName = typeof savedName === "string" && savedName.startsWith(`${stem}-`)
-        && /^-[1-9]\d{0,2}\.(csv|json)$/.test(savedName.slice(stem.length)) && savedName.endsWith(`.${format}`);
+        && /^-[1-9]\d{0,2}\.json$/.test(savedName.slice(stem.length));
       if (detail.saved === true && (savedName === filename || collisionName)) {
         finish(null, { saved: true, filename: detail.filename });
       } else {
