@@ -35,6 +35,7 @@ const USAGE = {
   user_quota: { total: 100, used: 25, remaining: 75, percentage: 0.25, unit: "credits" },
   total_usage_percentage: 0.25, is_quota_exceeded: false,
 };
+const USAGE_NOW_MS = Date.parse("2026-11-30T23:00:00Z");
 const unavailableRpc = async () => { throw new Error("local service unavailable"); };
 const response = (value) => ({ ok: true, status: 200, json: async () => value });
 
@@ -105,12 +106,13 @@ test("CN CLI keeps add-on credits separate from plan credits for both API shapes
   // Field names and separate bucket semantics come from the official
   // @qodercn-ai/qoderclicn 1.1.71 normalizer and /usage view; amounts are fixtures.
   const home = fixtureHome(t);
+  const options = { home, env: {}, rpcRequest: unavailableRpc, nowMs: USAGE_NOW_MS };
   for (const payload of [
     { ...USAGE, total_usage_percentage: 0.1, add_on_quota: { total: 500, used: 35, remaining: 465, percentage: 0.07 } },
     { displayMode: "qoder", qoderUsage: { userType: "personal_pro", userQuota: USAGE.user_quota,
       addOnQuota: { total: 500, used: 35, remaining: 465, percentage: 0.07 } } },
   ]) {
-    const result = await fetchQoderCnLimits({ home, env: {}, rpcRequest: unavailableRpc,
+    const result = await fetchQoderCnLimits({ ...options,
       fetchImpl: async () => response(payload) });
     assert.equal(result.primary_window.limit_credits, 100);
     assert.equal(result.primary_window.used_credits, 25);
@@ -122,7 +124,7 @@ test("CN CLI keeps add-on credits separate from plan credits for both API shapes
     assert.equal(result.tertiary_window.reset_at, null);
     // Fresh TTL inherits the written cli-api source (#955); last-good still
     // preserves add-on credits when the live CLI call expires.
-    const cached = await fetchQoderCnLimits({ home, env: {}, rpcRequest: unavailableRpc,
+    const cached = await fetchQoderCnLimits({ ...options,
       fetchImpl: async () => ({ ok: false, status: 401 }) });
     assert.equal(cached.source, "cli-api");
     assert.equal(cached.stale, false);
@@ -159,7 +161,7 @@ test("CN CLI rejects malformed quotas and ignores damaged encrypted credentials"
 
 test("CN CLI unauthorized responses prompt reauthentication and preserve a bounded last-good cache", async (t) => {
   const home = fixtureHome(t);
-  const options = { home, env: {}, rpcRequest: unavailableRpc };
+  const options = { home, env: {}, rpcRequest: unavailableRpc, nowMs: USAGE_NOW_MS };
   const expired = async () => ({ ok: false, status: 401 });
   const result = await fetchQoderCnLimits({ ...options, fetchImpl: expired });
   assert.equal(result.configured, true);
